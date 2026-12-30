@@ -27,7 +27,13 @@
         <strong id="phase">Off</strong>
         <span id="scene-summary" class="status-meta">No scene armed</span>
       </div>
-      <button id="refresh-button" class="quiet-button" type="button">Refresh</button>
+      <div class="status-controls" aria-label="Scene controls">
+        <button id="edit-setup-button" class="quiet-button" type="button" hidden>New setup</button>
+        <button id="pause-button" class="secondary-button" type="button" hidden>Pause</button>
+        <button id="resume-button" class="secondary-button" type="button" hidden>Resume</button>
+        <button id="end-button" class="danger-button" type="button" hidden>End scene</button>
+        <button id="refresh-button" class="quiet-button" type="button">Refresh</button>
+      </div>
     </section>
 
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
@@ -35,11 +41,12 @@
       Turn off CHIM's global <strong>Player Spectator</strong> setting for Pair, Group, and Free exchanges. Solo does not need it.
     </div>
 
-    <section class="panel" aria-labelledby="cast-heading">
+    <section id="setup-panel" class="panel setup-panel" aria-labelledby="cast-heading">
       <div class="section-heading">
-        <h2 id="cast-heading">1. Set up the scene</h2>
+        <h2 id="cast-heading">Scene setup</h2>
         <span id="cast-meta" class="small-copy"></span>
       </div>
+      <p id="setup-note" class="setup-note" hidden>The current scene stays unchanged. End it before arming these settings.</p>
 
       <div class="form-grid">
         <label class="field">
@@ -107,50 +114,54 @@
 
       <div class="actions-row">
         <button id="arm-button" class="primary-button" type="button" disabled>Arm scene</button>
-        <button id="pause-button" class="secondary-button" type="button" hidden>Pause</button>
-        <button id="resume-button" class="secondary-button" type="button" hidden>Resume</button>
-        <button id="end-button" class="danger-button" type="button" hidden>End scene</button>
       </div>
     </section>
 
-    <section id="direct-panel" class="panel" aria-labelledby="direct-heading" hidden>
-      <div class="section-heading">
-        <h2 id="direct-heading">2. Start the line</h2>
-        <span id="live-progress" class="small-copy" aria-live="polite"></span>
-      </div>
+    <div id="scene-workspace" class="scene-workspace">
+      <section id="activity-panel" class="panel activity-panel" aria-labelledby="activity-heading">
+        <div class="section-heading">
+          <h2 id="activity-heading">Conversation</h2>
+          <div class="activity-heading-meta">
+            <span id="live-progress" class="small-copy" aria-live="polite"></span>
+            <span class="small-copy privacy-note">Nearby actors hear spoken audio normally.</span>
+          </div>
+        </div>
+        <div id="solo-status" class="solo-card" hidden></div>
+        <ul id="recent-turns" class="recent-list" aria-live="polite">
+          <li class="muted">No turns yet.</li>
+        </ul>
+      </section>
 
-      <div id="routing-row" class="form-grid">
+      <section id="direct-panel" class="panel direct-panel" aria-labelledby="direct-heading" hidden>
+        <div class="section-heading">
+          <h2 id="direct-heading">Next line</h2>
+        </div>
+
+        <div id="routing-row" class="form-grid">
+          <label class="field">
+            <span>Speaker</span>
+            <select id="speaker"></select>
+          </label>
+          <label class="field">
+            <span>Listener</span>
+            <select id="listener"></select>
+          </label>
+        </div>
+
         <label class="field">
-          <span>Speaker</span>
-          <select id="speaker"></select>
+          <span id="input-label">Direction</span>
+          <textarea id="turn-text" rows="5" aria-describedby="input-help input-count" placeholder="What should happen next?"></textarea>
         </label>
-        <label class="field">
-          <span>Listener</span>
-          <select id="listener"></select>
-        </label>
-      </div>
+        <div class="input-meta">
+          <span id="input-help" class="small-copy"></span>
+          <span id="input-count" class="small-copy char-count">0 / 2000 characters</span>
+        </div>
 
-      <label class="field">
-        <span id="input-label">Direction</span>
-        <textarea id="turn-text" rows="3" maxlength="2000" placeholder="What should happen next?"></textarea>
-      </label>
-
-      <div class="actions-row">
-        <button id="send-button" class="primary-button" type="button">Send</button>
-        <span id="input-help" class="small-copy"></span>
-      </div>
-    </section>
-
-    <section id="activity-panel" class="panel" aria-labelledby="activity-heading">
-      <div class="section-heading">
-        <h2 id="activity-heading">Activity</h2>
-        <span class="small-copy">Nearby actors hear spoken audio normally.</span>
-      </div>
-      <div id="solo-status" class="solo-card" hidden></div>
-      <ul id="recent-turns" class="recent-list">
-        <li class="muted">No turns yet.</li>
-      </ul>
-    </section>
+        <div class="actions-row">
+          <button id="send-button" class="primary-button" type="button">Send</button>
+        </div>
+      </section>
+    </div>
   </main>
 
   <script src="../../../../PrismaUI/views/CHIM/plugin_bridge.js"></script>

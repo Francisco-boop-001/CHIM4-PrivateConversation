@@ -60,6 +60,8 @@ final class Plugin implements PluginInterface
         $registrar->filter(
             Hooks::DIALOGUE_CONTEXT_SECTIONS,
             static fn (ContextSectionsPayload $payload): ContextSectionsPayload => $hooks->onContextSections($payload),
+            // Hide every action provider's offer before the host applies hidden names.
+            priority: PHP_INT_MAX,
             turnKinds: [TurnKind::PLUGIN_TURN],
         );
         $registrar->filter(

@@ -9,31 +9,50 @@
   });
 
   function createApiClient(bridge, fetchFn, apiBase) {
+    function readResponse(httpStatus, body) {
+      if (httpStatus <= 0) {
+        return { ok: false, error: "transport", message: "Could not reach the CHIM server." };
+      }
+      if (httpStatus === 200) {
+        return body && typeof body === "object"
+          ? body
+          : { ok: false, error: "invalid_response", message: "Unexpected response from server." };
+      }
+      if (body && typeof body === "object" && body.ok === false) return body;
+      return {
+        ok: false,
+        error: "transport",
+        message: body && typeof body.message === "string"
+          ? body.message
+          : "CHIM returned HTTP " + httpStatus + "."
+      };
+    }
+
     return async function call(method, path, body) {
-      if (bridge && typeof bridge.callRoute === "function") {
-        const answer = await bridge.callRoute(method, path, body === undefined ? {} : { body });
-        if (!answer || answer.httpStatus !== 200) {
-          return { ok: false, error: "transport", message: "Could not reach the CHIM server." };
+      try {
+        if (bridge && typeof bridge.callRoute === "function") {
+          const answer = await bridge.callRoute(method, path, body === undefined ? {} : { body });
+          if (!answer || !Number.isInteger(answer.httpStatus)) {
+            return { ok: false, error: "transport", message: "Could not reach the CHIM server." };
+          }
+          return readResponse(answer.httpStatus, answer.body);
         }
-        return answer.body && typeof answer.body === "object"
-          ? answer.body
-          : { ok: false, error: "invalid_response", message: "Unexpected response from server." };
-      }
 
-      if (typeof fetchFn === "function" && apiBase) {
-        const base = String(apiBase).replace(/\/+$/, "") + "/";
-        const response = await fetchFn(base + path, {
-          method,
-          headers: body === undefined ? {} : { "Content-Type": "application/json" },
-          body: body === undefined ? undefined : JSON.stringify(body)
-        });
-        const data = await response.json().catch(function () { return null; });
-        return data && typeof data === "object"
-          ? data
-          : { ok: false, error: "invalid_response", message: "Unexpected response from server." };
-      }
+        if (typeof fetchFn === "function" && apiBase) {
+          const base = String(apiBase).replace(/\/+$/, "") + "/";
+          const response = await fetchFn(base + path, {
+            method,
+            headers: body === undefined ? {} : { "Content-Type": "application/json" },
+            body: body === undefined ? undefined : JSON.stringify(body)
+          });
+          const data = await response.json().catch(function () { return null; });
+          return readResponse(response.status, data);
+        }
 
-      return { ok: false, error: "no_transport", message: "CHIM bridge is unavailable." };
+        return { ok: false, error: "no_transport", message: "CHIM bridge is unavailable." };
+      } catch (error) {
+        return { ok: false, error: "transport", message: "CHIM request failed. Check the connection and refresh." };
+      }
     };
   }
 
@@ -55,6 +74,9 @@
       phase: $("phase"),
       sceneSummary: $("scene-summary"),
       refresh: $("refresh-button"),
+      setupPanel: $("setup-panel"),
+      editSetup: $("edit-setup-button"),
+      setupNote: $("setup-note"),
       notice: $("notice"),
       spectatorBanner: $("spectator-banner"),
       castMeta: $("cast-meta"),
@@ -73,6 +95,7 @@
       pause: $("pause-button"),
       resume: $("resume-button"),
       end: $("end-button"),
+      workspace: $("scene-workspace"),
       directPanel: $("direct-panel"),
       liveProgress: $("live-progress"),
       routingRow: $("routing-row"),
@@ -82,6 +105,7 @@
       turnText: $("turn-text"),
       send: $("send-button"),
       inputHelp: $("input-help"),
+      inputCount: $("input-count"),
       soloStatus: $("solo-status"),
       recentTurns: $("recent-turns")
     };
@@ -99,6 +123,9 @@
     let selectedActorIds = new Set();
     let pollTimer = null;
     let busy = false;
+    let setupExpanded = false;
+    let queuedReplyPolls = 0;
+    let queuedReplyTurnId = null;
 
     if (!bridge && el.windowNav) {
       el.windowNav.hidden = true;
@@ -124,6 +151,10 @@
       el.notice.className = kind === "error" ? "notice notice-error" : (kind === "warn" ? "notice notice-warn" : "notice");
     }
 
+    function hasActiveWork() {
+      return !!state.activeTurn || !!(state.pendingSolo && (state.pendingSolo.status === "pending" || state.pendingSolo.status === "running"));
+    }
+
     function syncModeControls() {
       const mode = el.mode.value;
       const isSolo = mode === "solo";
@@ -140,12 +171,15 @@
           : "(" + count + " selected · need " + min + "–" + max + ")";
       }
       if (el.arm) {
-        el.arm.disabled = busy || count < min || count > max;
+        el.arm.textContent = state.scene ? "Replace scene" : "Arm scene";
+        el.arm.disabled = busy || hasActiveWork() || count < min || count > max;
       }
     }
 
     function renderCast() {
       el.actors.innerHTML = "";
+      const validIds = new Set(castActors.map(function (a) { return a.characterId; }));
+      selectedActorIds = new Set(Array.from(selectedActorIds).filter(function (id) { return validIds.has(id); }));
       if (castActors.length === 0) {
         const empty = doc.createElement("p");
         empty.className = "muted";
@@ -154,8 +188,6 @@
         syncModeControls();
         return;
       }
-      const validIds = new Set(castActors.map(function (a) { return a.characterId; }));
-      selectedActorIds = new Set(Array.from(selectedActorIds).filter(function (id) { return validIds.has(id); }));
 
       castActors.forEach(function (actor) {
         const label = doc.createElement("label");
@@ -216,7 +248,9 @@
       if (!scene) return;
       const isSolo = scene.mode === "solo";
       const listenerId = isSolo ? 0 : Number(el.listener.value);
-      const hasActive = !!state.activeTurn || (state.pendingSolo && (state.pendingSolo.status === "pending" || state.pendingSolo.status === "running"));
+      const maxCharacters = scene.includePlayer && !isSolo ? 1000 : 2000;
+      const characterCount = Array.from(el.turnText.value.trim()).length;
+      const overLimit = characterCount > maxCharacters;
 
       if (isSolo) {
         el.inputLabel.textContent = "Reflection direction";
@@ -231,10 +265,28 @@
         el.send.textContent = scene.maxTurns > 1 ? "Start exchange (" + scene.maxTurns + " turns)" : "Queue turn";
         el.inputHelp.textContent = "Guides the NPC; not spoken as your character.";
       }
-      el.send.disabled = busy || hasActive || state.phase !== "armed";
+      if (el.inputCount) {
+        el.inputCount.textContent = characterCount + " / " + maxCharacters + " characters";
+        el.inputCount.className = overLimit ? "small-copy char-count over-limit" : "small-copy char-count";
+      }
+      el.send.disabled = busy || hasActiveWork() || state.phase !== "armed" || overLimit;
+    }
+
+    function turnWarning(item) {
+      if (item.reason === "not_played") {
+        return "CHIM reported no playback; the line was excluded from the PCV transcript. Saved text or audio is not confirmed. Focus Skyrim and unpause before continuing. No automatic retry was sent.";
+      }
+      if (item.reason === "continuation_failed") {
+        return "Next turn unconfirmed. Check the game connection, then keep Skyrim focused and unpaused before continuing. No automatic retry was sent.";
+      }
+      if (item.status === "queued" && item.turnId != null && String(item.turnId) === queuedReplyTurnId && queuedReplyPolls >= 6) {
+        return "This reply is still pending. Use Refresh to check this turn again; no automatic retry was sent.";
+      }
+      return "";
     }
 
     function renderStatus() {
+      syncQueuedReplyBudget();
       const phase = state.phase || "off";
       const scene = state.scene;
       el.phase.textContent = phase === "armed" ? "Armed" : (phase === "paused" ? "Paused" : "Off");
@@ -242,9 +294,24 @@
 
       if (scene) {
         const names = scene.actors.map(function (a) { return a.name; }).join(", ");
-        el.sceneSummary.textContent = scene.mode.toUpperCase() + " · " + names;
+        el.sceneSummary.textContent = scene.mode.toUpperCase() + " · " + names + (phase === "paused" ? " · Resume to continue" : "");
       } else {
         el.sceneSummary.textContent = "No scene armed";
+        setupExpanded = false;
+      }
+
+      if (el.setupPanel) el.setupPanel.hidden = !!scene && !setupExpanded;
+      if (el.editSetup) {
+        el.editSetup.hidden = !scene;
+        el.editSetup.textContent = setupExpanded ? "Hide setup" : "New setup";
+      }
+      if (el.setupNote) {
+        el.setupNote.hidden = !(setupExpanded && scene);
+        el.setupNote.textContent = !scene
+          ? ""
+          : hasActiveWork()
+            ? "A turn is still running. Wait for it to finish before replacing the scene."
+            : "Arming these settings replaces the current scene.";
       }
 
       if (el.spectatorBanner) {
@@ -255,6 +322,9 @@
       el.pause.hidden = phase !== "armed";
       el.resume.hidden = phase !== "paused";
       el.end.hidden = phase === "off" && !scene;
+      if (el.workspace) {
+        el.workspace.className = phase === "armed" && scene ? "scene-workspace has-composer" : "scene-workspace";
+      }
 
       if (phase === "armed" && scene) {
         el.directPanel.hidden = false;
@@ -279,6 +349,7 @@
         }
       } else {
         el.directPanel.hidden = true;
+        el.liveProgress.textContent = "";
       }
 
       if (state.pendingSolo) {
@@ -308,13 +379,32 @@
         recent.forEach(function (item) {
           const li = doc.createElement("li");
           li.className = "recent-item";
+          const heading = doc.createElement("div");
+          heading.className = "recent-heading";
           const main = doc.createElement("span");
-          main.textContent = item.speaker + " → " + item.listener + (item.line ? ": \"" + item.line + "\"" : "");
+          main.className = "recent-speaker";
+          main.textContent = item.speaker + " → " + item.listener;
           const badge = doc.createElement("span");
           badge.className = "recent-badge";
-          badge.textContent = item.reason ? item.status + " (" + item.reason + ")" : item.status;
-          li.appendChild(main);
-          li.appendChild(badge);
+          badge.textContent = item.status === "spoken"
+            ? "CHIM completed · playback unconfirmed"
+            : (item.reason ? item.status + " (" + item.reason + ")" : item.status);
+          heading.appendChild(main);
+          heading.appendChild(badge);
+          li.appendChild(heading);
+          if (item.line) {
+            const line = doc.createElement("p");
+            line.className = "recent-line";
+            line.textContent = item.line;
+            li.appendChild(line);
+          }
+          const warning = turnWarning(item);
+          if (warning) {
+            const note = doc.createElement("p");
+            note.className = "turn-warning";
+            note.textContent = warning;
+            li.appendChild(note);
+          }
           el.recentTurns.appendChild(li);
         });
       }
@@ -323,9 +413,32 @@
       schedulePoll();
     }
 
+    function pendingQueuedReplyTurnId() {
+      const recent = Array.isArray(state.recentTurns) ? state.recentTurns : [];
+      if (state.scene && state.scene.mode === "solo") return null;
+      for (let i = recent.length - 1; i >= 0; i -= 1) {
+        const item = recent[i];
+        if (item.mode === "solo" || item.status !== "queued" || !item.line) continue;
+        if (typeof item.turnId !== "string" && typeof item.turnId !== "number") continue;
+        const turnId = String(item.turnId);
+        if (turnId) return turnId;
+      }
+      return null;
+    }
+
+    function syncQueuedReplyBudget() {
+      const turnId = pendingQueuedReplyTurnId();
+      if (turnId !== queuedReplyTurnId) {
+        queuedReplyTurnId = turnId;
+        queuedReplyPolls = 0;
+      }
+      if (!turnId) queuedReplyPolls = 0;
+      return turnId;
+    }
+
     function needsPolling() {
-      if (state.activeTurn) return true;
-      return !!(state.pendingSolo && (state.pendingSolo.status === "pending" || state.pendingSolo.status === "running"));
+      const turnId = syncQueuedReplyBudget();
+      return hasActiveWork() || (!!turnId && queuedReplyPolls < 6);
     }
 
     function stopPoll() {
@@ -338,9 +451,10 @@
     function schedulePoll() {
       stopPoll();
       if (!needsPolling()) return;
+      if (!hasActiveWork() && queuedReplyTurnId) queuedReplyPolls += 1;
       pollTimer = setTimer(function () {
         pollTimer = null;
-        refreshStatus();
+        return refreshStatus();
       }, 2000);
     }
 
@@ -357,18 +471,28 @@
     async function refreshAll() {
       showNotice("");
       const [castRes, statusRes] = await Promise.all([api("GET", "cast"), api("GET", "status")]);
+      let castError = null;
       if (castRes && castRes.ok) {
         castActors = Array.isArray(castRes.actors) ? castRes.actors : [];
         if (el.castMeta) {
           el.castMeta.textContent = castActors.length + " nearby";
         }
         renderCast();
+      } else {
+        castActors = [];
+        selectedActorIds.clear();
+        if (el.castMeta) el.castMeta.textContent = "Unavailable";
+        renderCast();
+        castError = castRes && castRes.message;
       }
       if (statusRes && statusRes.ok) {
         state = statusRes;
         renderStatus();
       } else if (statusRes && statusRes.message) {
         showNotice(statusRes.message, "error");
+      }
+      if (castError && !(statusRes && statusRes.message)) {
+        showNotice(castError, "error");
       }
     }
 
@@ -397,11 +521,17 @@
     });
     el.speaker.addEventListener("change", function () { syncListenerOptions(state.scene); });
     el.listener.addEventListener("change", function () { updateSendButton(state.scene); });
+    el.turnText.addEventListener("input", function () { updateSendButton(state.scene); });
     el.refresh.addEventListener("click", refreshAll);
+    el.editSetup.addEventListener("click", function () {
+      setupExpanded = !setupExpanded;
+      renderStatus();
+    });
 
     el.arm.addEventListener("click", function () {
       return withBusy(async function () {
         showNotice("");
+        const replacingScene = !!state.scene;
         const mode = el.mode.value;
         const payload = {
           mode,
@@ -416,7 +546,8 @@
         const answer = await api("POST", "arm", payload);
         if (answer && answer.ok) {
           state = answer;
-          showNotice("Scene armed.", "info");
+          setupExpanded = false;
+          showNotice(replacingScene ? "Scene replaced." : "Scene armed.", "info");
           renderStatus();
         } else {
           showNotice((answer && answer.message) || "Could not arm scene.", "error");
@@ -433,6 +564,12 @@
           return;
         }
         const scene = state.scene;
+        const maxCharacters = scene && scene.includePlayer && scene.mode !== "solo" ? 1000 : 2000;
+        const characterCount = Array.from(text).length;
+        if (characterCount > maxCharacters) {
+          showNotice("This text is " + characterCount + " characters. The limit is " + maxCharacters + "; shorten it to send. Your draft is still here.", "warn");
+          return;
+        }
         const payload = { text, requestId: newRequestId() };
         if (scene && scene.mode !== "solo") {
           payload.speakerCharacterId = Number(el.speaker.value);
@@ -482,6 +619,7 @@
         if (answer && answer.ok) {
           state = answer;
           showNotice("Scene ended.", "info");
+          setupExpanded = false;
           renderStatus();
         } else {
           showNotice((answer && answer.message) || "Could not end scene.", "error");

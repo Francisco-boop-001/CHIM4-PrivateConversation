@@ -76,18 +76,22 @@ final class SceneStore
     }
 
     /** @param array<string, mixed> $state */
-    public static function appendTranscript(array &$state, string $speaker, string $listener, string $text): void
+    public static function appendTranscript(array &$state, string $speaker, string $listener, string $text, ?string $turnId = null): void
     {
         $text = trim($text);
         if ($text === '') {
             return;
         }
         $transcript = is_array($state['transcript'] ?? null) ? array_values($state['transcript']) : [];
-        $transcript[] = [
+        $entry = [
             'speaker' => $speaker,
             'listener' => $listener,
             'text' => mb_strlen($text, 'UTF-8') > 1200 ? mb_substr($text, 0, 1200, 'UTF-8') : $text,
         ];
+        if ($turnId !== null) {
+            $entry['turnId'] = $turnId;
+        }
+        $transcript[] = $entry;
         $state['transcript'] = self::trimList($transcript, self::MAX_TRANSCRIPT);
     }
 

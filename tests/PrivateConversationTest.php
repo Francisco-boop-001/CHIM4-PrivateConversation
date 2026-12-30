@@ -45,7 +45,7 @@ final class PrivateConversationTest extends TestCase
     {
         $manifest = (new ManifestReader())->read(self::PLUGIN_DIR);
         self::assertSame('private-conversation', $manifest->id);
-        self::assertSame('0.2.0-beta.1', $manifest->version);
+        self::assertSame('0.2.0-beta.2', $manifest->version);
         self::assertSame('ingame/index.html', $manifest->ingamePage);
         self::assertSame('index.php', $manifest->page['url'] ?? null);
         self::assertSame('https://github.com/Francisco-boop-001/CHIM4-PrivateConversation', $manifest->homepage);
@@ -118,7 +118,9 @@ final class PrivateConversationTest extends TestCase
         ]);
         $manager = new SceneManager($context, $store, $reflector, static function () use (&$now): int { return $now; }, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
             'spectatorEnabled' => static fn (): bool => true,
+            'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
             'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
         ]);
         $worker = new SoloWorker($manager);
@@ -179,6 +181,8 @@ final class PrivateConversationTest extends TestCase
         $store = new SceneStore($context->saveStore());
         $manager = new SceneManager($context, $store, new SoloReflector($context), static function () use (&$now): int { return $now; }, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
+            'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
             'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
         ]);
         $manager->arm(['mode' => 'solo', 'actorIds' => [10]]);
@@ -227,6 +231,10 @@ final class PrivateConversationTest extends TestCase
                 100 + $hop,
                 TurnKind::PLUGIN_TURN,
                 $last['turnId'],
+            ));
+            $manager->onTurnCompleted(new TurnCompletedEvent(
+                'pt-1', $last['turnId'], 'start_turn', 'full', (int) $last['speaker'], null,
+                TurnCompletedEvent::SPOKEN, null, '2026-12-28T00:00:00Z'
             ));
         }
 
@@ -290,8 +298,203 @@ final class PrivateConversationTest extends TestCase
                 TurnKind::PLUGIN_TURN,
                 $last['turnId'],
             ));
+            $manager->onTurnCompleted(new TurnCompletedEvent(
+                'pt-1', $last['turnId'], 'start_turn', 'full', (int) $last['speaker'], null,
+                TurnCompletedEvent::SPOKEN, null, '2026-12-28T00:00:00Z'
+            ));
         }
         self::assertSame([12, 13, 14], array_column($context->gameService->turns, 'speaker'));
+    }
+
+    public function testCastRecoversNearestSameLocationSightingsAndArmUsesThatCast(): void
+    {
+        $events = [
+            ['eventId' => 50, 'playthroughId' => 'pt-1', 'eventType' => 'location', 'gamets' => 100000, 'locationId' => 7, 'charactersPresent' => []],
+            ['eventId' => 49, 'playthroughId' => 'pt-1', 'eventType' => 'player.action', 'gamets' => 99950, 'locationId' => 7, 'charactersPresent' => [
+                ['player' => true], ['character_id' => 12, 'role' => 'actor'], ['character_id' => 13, 'role' => 'target'],
+            ]],
+            ['eventId' => 48, 'playthroughId' => 'pt-1', 'eventType' => 'dialogue', 'gamets' => 99940, 'locationId' => 7, 'charactersPresent' => [
+                ['character_id' => 14, 'role' => 'listener'],
+            ]],
+            ['eventId' => 47, 'playthroughId' => 'pt-1', 'eventType' => 'location', 'gamets' => 99900, 'locationId' => 6, 'charactersPresent' => [
+                ['character_id' => 14, 'role' => 'present'],
+            ]],
+        ];
+        $context = new TestPluginContext();
+        $store = new SceneStore($context->saveStore());
+        $manager = new SceneManager($context, $store, new SoloReflector($context), null, [
+            'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 100000, 'gametm' => 0],
+            'nearbyActors' => static fn (): array => ['eventId' => 50, 'gamets' => 100000, 'actors' => []],
+            'recentEvents' => static fn (): array => $events,
+            'getNpc' => static fn (int $id): ?array => isset([12 => 'Mira', 13 => 'Nils', 14 => 'Talia'][$id])
+                ? ['characterId' => $id, 'name' => [12 => 'Mira', 13 => 'Nils', 14 => 'Talia'][$id], 'isDead' => false]
+                : null,
+        ]);
+
+        $cast = $manager->cast();
+        self::assertSame(50, $cast['eventId']);
+        self::assertSame(100000, $cast['gamets']);
+        self::assertSame([
+            ['characterId' => 12, 'name' => 'Mira', 'role' => 'actor'],
+            ['characterId' => 13, 'name' => 'Nils', 'role' => 'target'],
+        ], $cast['actors']);
+
+        $armed = $manager->arm(['mode' => 'pair', 'actorIds' => [13, 12]]);
+        self::assertTrue($armed['ok']);
+        self::assertSame([13, 12], array_column($armed['scene']['actors'], 'characterId'));
+        $refused = $manager->arm(['mode' => 'pair', 'actorIds' => [12, 14]]);
+        self::assertFalse($refused['ok']);
+        self::assertSame('bad_request', $refused['error']);
+    }
+
+    public function testCastRejectsDeadUnknownAndStaleActorsWithoutNameFallback(): void
+    {
+        $historyReads = 0;
+        $context = new TestPluginContext();
+        $manager = new SceneManager($context, new SceneStore($context->saveStore()), new SoloReflector($context), null, [
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 200000, 'gametm' => 0],
+            'nearbyActors' => static fn (): array => ['eventId' => 60, 'gamets' => 200000, 'actors' => [
+                ['characterId' => 12, 'name' => 'Guessed Dead'], ['characterId' => 13, 'name' => 'Guessed Unknown'],
+                ['characterId' => 14, 'name' => 'Unlinked'], ['characterId' => 15, 'name' => 'Dynamic NPC'],
+            ]],
+            'recentEvents' => static function () use (&$historyReads): array {
+                ++$historyReads;
+                return [];
+            },
+            'getNpc' => static fn (int $id): ?array => match ($id) {
+                12 => ['characterId' => 12, 'name' => 'Mira', 'isDead' => true],
+                14 => ['characterId' => 14, 'name' => 'Unlinked', 'isDead' => false, 'plugin' => null],
+                15 => ['characterId' => 15, 'name' => 'Dynamic NPC', 'isDead' => false, 'plugin' => ''],
+                default => null,
+            },
+        ]);
+        self::assertSame([15], array_column($manager->cast()['actors'], 'characterId'));
+        self::assertSame(0, $historyReads, 'Raw nearby rows with dead or unavailable profiles must not be replaced by older sightings.');
+
+        $stale = new SceneManager($context, new SceneStore(new InMemoryPluginStore()), new SoloReflector($context), null, [
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 200000, 'gametm' => 0],
+            'nearbyActors' => static fn (): array => ['eventId' => 61, 'gamets' => 150000, 'actors' => [
+                ['characterId' => 14, 'name' => 'Talia'],
+            ]],
+            'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Talia', 'isDead' => false],
+        ]);
+        self::assertSame([], $stale->cast()['actors']);
+    }
+
+    public function testNewerEmptyDialogueStopsCastRecoveryAndOldPlaythroughEventsAreIgnored(): void
+    {
+        $events = [
+            ['eventId' => 70, 'playthroughId' => 'pt-1', 'eventType' => 'location', 'gamets' => 300000, 'locationId' => 7, 'charactersPresent' => []],
+            ['eventId' => 69, 'playthroughId' => 'pt-1', 'eventType' => 'dialogue', 'gamets' => 299990, 'locationId' => 7, 'charactersPresent' => []],
+            ['eventId' => 68, 'playthroughId' => 'pt-1', 'eventType' => 'player.action', 'gamets' => 299980, 'locationId' => 7, 'charactersPresent' => [
+                ['character_id' => 12, 'role' => 'actor'],
+            ]],
+        ];
+        $context = new TestPluginContext();
+        $manager = new SceneManager($context, new SceneStore($context->saveStore()), new SoloReflector($context), null, [
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 300000, 'gametm' => 0],
+            'nearbyActors' => static fn (): array => ['eventId' => 70, 'gamets' => 300000, 'actors' => []],
+            'recentEvents' => static fn (): array => $events,
+            'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Mira', 'isDead' => false],
+        ]);
+        self::assertSame([], $manager->cast()['actors']);
+
+        $events[1]['eventType'] = 'player.action';
+        $events[1]['charactersPresent'] = [['player' => true]];
+        foreach ([
+            ['playthroughId' => 'pt-old', 'locationId' => 7],
+            ['playthroughId' => 'pt-1', 'locationId' => 6],
+        ] as $boundary) {
+            $events[2]['playthroughId'] = $boundary['playthroughId'];
+            $events[2]['locationId'] = $boundary['locationId'];
+            $manager = new SceneManager($context, new SceneStore(new InMemoryPluginStore()), new SoloReflector($context), null, [
+                'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 300000, 'gametm' => 0],
+                'nearbyActors' => static fn (): array => ['eventId' => 70, 'gamets' => 300000, 'actors' => []],
+                'recentEvents' => static fn (): array => $events,
+                'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Mira', 'isDead' => false],
+            ]);
+            self::assertSame([], $manager->cast()['actors']);
+        }
+    }
+
+    public function testPlayerAndDirectionTextUseTheirCHIMLimitsAndConnectionErrorStaysAmbiguous(): void
+    {
+        [$context, $manager] = $this->makeConversationRig();
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'includePlayer' => true, 'maxTurns' => 1]);
+        $tooLongPlayer = $manager->send([
+            'speakerCharacterId' => 12,
+            'listenerCharacterId' => 0,
+            'text' => str_repeat('p', 1001),
+        ]);
+        self::assertSame('bad_request', $tooLongPlayer['error']);
+        $playerLine = $manager->send([
+            'speakerCharacterId' => 12,
+            'listenerCharacterId' => 0,
+            'text' => str_repeat('p', 1000),
+        ]);
+        self::assertTrue($playerLine['ok']);
+
+        [$context, $manager] = $this->makeConversationRig();
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'maxTurns' => 1]);
+        $tooLongDirection = $manager->send([
+            'speakerCharacterId' => 12,
+            'listenerCharacterId' => 13,
+            'text' => str_repeat('d', 2001),
+        ]);
+        self::assertSame('bad_request', $tooLongDirection['error']);
+        $direction = $manager->send([
+            'speakerCharacterId' => 12,
+            'listenerCharacterId' => 13,
+            'text' => str_repeat('d', 2000),
+        ]);
+        self::assertTrue($direction['ok']);
+
+        [$context, $manager] = $this->makeConversationRig();
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'maxTurns' => 1]);
+        $context->gameService->failNext = true;
+        $failure = $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Check the gate.']);
+        self::assertSame('turn_start_failed', $failure['error']);
+        self::assertStringContainsString('paused or unfocused', $failure['message']);
+        self::assertStringContainsString('connection may be unavailable', $failure['message']);
+    }
+
+    public function testNotPlayedKeepsRecentTextButRemovesOnlyThatTurnFromTranscript(): void
+    {
+        [$context, $manager] = $this->makeConversationRig();
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'includePlayer' => true, 'maxTurns' => 1]);
+        $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Wait here.']);
+        $turnId = $context->gameService->turns[0]['turnId'];
+        $manager->onReplyCompleted(new DialogueReplyCompletedEvent(
+            'r-not-played', 'pt-1', null, 12, 'The line was generated but not played.', [], 1, TurnKind::PLUGIN_TURN, $turnId
+        ));
+        $beforeFailure = $manager->status();
+        self::assertSame('The line was generated but not played.', $beforeFailure['recentTurns'][0]['line']);
+        self::assertSame(2, $beforeFailure['transcriptCount']);
+        self::assertSame([$turnId, $turnId], array_column($context->store->get(SceneStore::KEY)['transcript'], 'turnId'));
+
+        $manager->onTurnCompleted(new TurnCompletedEvent(
+            'pt-1', $turnId, 'start_turn', 'full', 12, null, TurnCompletedEvent::FAILED, 'not_played', '2026-12-28T00:00:00Z'
+        ));
+        $afterFailure = $manager->status();
+        self::assertSame(0, $afterFailure['transcriptCount']);
+        self::assertSame('failed', $afterFailure['recentTurns'][0]['status']);
+        self::assertSame('not_played', $afterFailure['recentTurns'][0]['reason']);
+        self::assertSame('The line was generated but not played.', $afterFailure['recentTurns'][0]['line']);
+
+        [$context, $manager] = $this->makeConversationRig();
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'maxTurns' => 4]);
+        $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Wait here.']);
+        $turnId = $context->gameService->turns[0]['turnId'];
+        $manager->onTurnCompleted(new TurnCompletedEvent(
+            'pt-1', $turnId, 'start_turn', 'full', 12, null, TurnCompletedEvent::FAILED, 'not_played', '2026-12-28T00:00:00Z'
+        ));
+        $manager->onReplyCompleted(new DialogueReplyCompletedEvent(
+            'r-late', 'pt-1', null, 12, 'Late reply.', [], 2, TurnKind::PLUGIN_TURN, $turnId
+        ));
+        self::assertCount(1, $context->gameService->turns);
+        self::assertSame(0, $manager->status()['transcriptCount']);
+        self::assertNull($manager->status()['recentTurns'][0]['line'] ?? null);
     }
 
     public function testSceneHooksFilterContextStripMarkerAndIgnoreForeignTurns(): void
@@ -371,6 +574,8 @@ final class PrivateConversationTest extends TestCase
         ]);
         $manager = new SceneManager($context, $store, $reflector, null, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
+            'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
             'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
         ]);
         $worker = new SoloWorker($manager);
@@ -412,6 +617,8 @@ final class PrivateConversationTest extends TestCase
             ]);
             $manager = new SceneManager($context, $store, $reflector, null, [
                 'playthroughActive' => static fn (): bool => true,
+                'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
+                'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
                 'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
             ]);
             $worker = new SoloWorker($manager);
@@ -447,6 +654,8 @@ final class PrivateConversationTest extends TestCase
         ]);
         $manager = new SceneManager($context, $store, $reflector, null, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
+            'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
             'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
         ]);
         $worker = new SoloWorker($manager);
@@ -514,6 +723,8 @@ final class PrivateConversationTest extends TestCase
         ]);
         $manager = new SceneManager($context, $store, $reflector, null, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
+            'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
             'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
         ]);
         $worker = new SoloWorker($manager);
@@ -551,6 +762,8 @@ final class PrivateConversationTest extends TestCase
         ]);
         $manager2 = new SceneManager($context, $store2, $reflector2, null, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
+            'nearbyActors' => self::nearbyRows([10 => 'Lydia']),
             'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Lydia', 'isDead' => false],
         ]);
         $manager2->arm(['mode' => 'solo', 'actorIds' => [10]]);
@@ -586,11 +799,23 @@ final class PrivateConversationTest extends TestCase
         $store = new SceneStore($context->saveStore());
         $manager = new SceneManager($context, $store, new SoloReflector($context), null, [
             'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
             'spectatorEnabled' => static fn (): bool => false,
+            'nearbyActors' => self::nearbyRows([12 => 'Mira', 13 => 'Nils', 14 => 'Talia']),
             'getNpc' => static fn (int $id): ?array => isset($names[$id]) ? ['characterId' => $id, 'name' => $names[$id], 'isDead' => false] : null,
         ]);
         $hooks = new SceneHooks($store, static fn (string $chainId, ?string $expectedTurnId): bool => $chainId === 'chain-owned');
         return [$context, $manager, $hooks];
+    }
+
+    /** @param array<int, string> $names */
+    private static function nearbyRows(array $names): \Closure
+    {
+        $actors = [];
+        foreach ($names as $characterId => $name) {
+            $actors[] = ['characterId' => $characterId, 'name' => $name, 'role' => 'present'];
+        }
+        return static fn (): array => ['eventId' => 1, 'gamets' => 1000, 'actors' => $actors];
     }
 }
 
@@ -667,7 +892,7 @@ final class TestPluginContext implements PluginContext
     }
 
     public function id(): string { return Plugin::ID; }
-    public function version(): string { return '0.2.0-beta.1'; }
+    public function version(): string { return '0.2.0-beta.2'; }
     public function setting(string $name): mixed { return null; }
     public function log(int $level, string $message): void {}
     public function npcData(int $characterId): array { return []; }

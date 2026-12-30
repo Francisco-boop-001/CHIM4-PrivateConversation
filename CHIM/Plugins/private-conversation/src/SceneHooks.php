@@ -14,7 +14,8 @@ final class SceneHooks
 {
     public const MARKER_PATTERN = '/\[PCV:([0-9a-f]{12})\]\r?\n?/i';
 
-    private const LATE_BUILTIN_ACTIONS = [
+    /** Built-in and content actions the host can append after context filters. */
+    private const LATE_ACTIONS = [
         'travel_to',
         'go_through',
         'move_to',
@@ -25,6 +26,12 @@ final class SceneHooks
         'brawl',
         'surrender',
         'vampire_feed',
+        'StartMassage',
+        'Kiss',
+        'Hug',
+        'HoldHands',
+        'PutOnClothes',
+        'RefuseSex',
     ];
 
     /**
@@ -111,11 +118,19 @@ final class SceneHooks
                         $actionNames[] = $action['name'];
                     }
                 }
-                $actionNames = array_values(array_unique([...$actionNames, ...self::LATE_BUILTIN_ACTIONS]));
-                try {
-                    $filtered = $filtered->withoutActions($actionNames);
-                } catch (InvalidArgumentException) {
-                    // Leave prior hides intact if CHIM's 128-name budget is full.
+                $alreadyHidden = $filtered->hiddenActions();
+                $actionNames = array_values(array_unique([...self::LATE_ACTIONS, ...$actionNames]));
+                $actionNames = array_values(array_filter(
+                    $actionNames,
+                    static fn (string $name): bool => !in_array($name, $alreadyHidden, true)
+                ));
+                $actionNames = array_slice($actionNames, 0, max(0, 128 - count($alreadyHidden)));
+                if ($actionNames !== []) {
+                    try {
+                        $filtered = $filtered->withoutActions($actionNames);
+                    } catch (InvalidArgumentException) {
+                        // Leave prior hides intact if CHIM rejects a name.
+                    }
                 }
             }
 

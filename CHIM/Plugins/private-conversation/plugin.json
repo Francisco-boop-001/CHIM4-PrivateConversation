@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/1e383fb08b04a4d407d379f0a9a3d286f72ba746/client/docs/plugins/plugin.schema.json",
   "id": "private-conversation",
   "name": "Private Conversation",
-  "version": "0.2.0-beta.1",
+  "version": "0.2.0-beta.2",
   "authors": [
     {
       "name": "Francisco"

@@ -209,16 +209,34 @@ test("bridge failures preserve a helpful 409 body and hide transport status zero
 
 test("empty or failed cast refresh clears stale selections and prevents arming", async () => {
   const doc = makeDoc();
-  let castResponse = { httpStatus: 200, body: { ok: true, actors: [{ characterId: 12, name: "Mira" }, { characterId: 13, name: "Nils" }] } };
+  let castResponse = { httpStatus: 200, body: { ok: true, actors: [] } };
+  let castCalls = 0;
+  const nonReadCalls = [];
   const bridge = {
     async callRoute(method, path) {
-      if (method === "GET" && path === "cast") return castResponse;
+      if (method === "GET" && path === "cast") {
+        castCalls += 1;
+        return castResponse;
+      }
       if (method === "GET" && path === "status") return { httpStatus: 200, body: { ok: true, phase: "off", scene: null, activeTurn: null, pendingSolo: null, recentTurns: [] } };
+      nonReadCalls.push({ method, path });
       return { httpStatus: 404, body: { ok: false, message: "Unexpected route." } };
     }
   };
   const ui = app.init(doc, { bridge, setTimeout: () => 1, clearTimeout: () => {} });
   await ui.ready;
+  assert.equal(castCalls, 1);
+  assert.match(doc.getElementById("actor-options").children[0].textContent, /No nearby CHIM NPCs found/);
+  assert.match(doc.getElementById("actor-options").children[0].textContent, /Move closer.*Refresh/);
+  assert.doesNotMatch(doc.getElementById("actor-options").children[0].textContent, /speak/i);
+  assert.equal(doc.getElementById("refresh-button").disabled, false);
+
+  castResponse = { httpStatus: 200, body: { ok: true, actors: [{ characterId: 12, name: "Mira", role: "present" }, { characterId: 13, name: "Nils", role: "present" }] } };
+  await doc.getElementById("refresh-button").dispatch("click");
+  assert.equal(castCalls, 2);
+  assert.equal(doc.getElementById("actor-options").children.length, 2);
+  assert.equal(doc.getElementById("actor-options").children[0].children[1].textContent, "Mira");
+
   const chips = doc.getElementById("actor-options").children;
   chips[0].children[0].checked = true;
   await chips[0].children[0].dispatch("change");
@@ -231,7 +249,14 @@ test("empty or failed cast refresh clears stale selections and prevents arming",
   assert.equal(doc.getElementById("actor-options").children.length, 1);
   assert.equal(doc.getElementById("arm-button").disabled, true);
   assert.equal(doc.getElementById("cast-meta").textContent, "Unavailable");
-  assert.match(doc.getElementById("notice").textContent, /Nearby cast is unavailable/);
+  assert.equal(doc.getElementById("notice").textContent, "Nearby cast is unavailable; refresh status.");
+  assert.match(doc.getElementById("actor-options").children[0].textContent, /scan is unavailable/i);
+  assert.equal(doc.getElementById("refresh-button").disabled, false);
+
+  castResponse = { httpStatus: 200, body: { ok: true } };
+  await doc.getElementById("refresh-button").dispatch("click");
+  assert.equal(doc.getElementById("cast-meta").textContent, "Unavailable");
+  assert.equal(doc.getElementById("notice").textContent, "Nearby NPC scan returned an invalid response.");
 
   castResponse = { httpStatus: 200, body: { ok: true, actors: [{ characterId: 12, name: "Mira" }, { characterId: 13, name: "Nils" }] } };
   await doc.getElementById("refresh-button").dispatch("click");
@@ -245,6 +270,39 @@ test("empty or failed cast refresh clears stale selections and prevents arming",
   assert.equal(doc.getElementById("actor-options").children.length, 1);
   assert.equal(doc.getElementById("arm-button").disabled, true);
   assert.equal(doc.getElementById("cast-meta").textContent, "0 nearby");
+  assert.deepEqual(nonReadCalls, []);
+});
+
+test("newer Refresh wins over a slower initial cast scan", async () => {
+  const doc = makeDoc();
+  let resolveInitialCast;
+  const initialCast = new Promise((resolve) => { resolveInitialCast = resolve; });
+  let castCalls = 0;
+  const bridge = {
+    async callRoute(method, path) {
+      if (method === "GET" && path === "cast") {
+        castCalls += 1;
+        if (castCalls === 1) return initialCast;
+        return { httpStatus: 200, body: { ok: true, actors: [] } };
+      }
+      if (method === "GET" && path === "status") {
+        return { httpStatus: 200, body: { ok: true, phase: "off", scene: null, activeTurn: null, pendingSolo: null, recentTurns: [] } };
+      }
+      return { httpStatus: 404, body: { ok: false, message: "Unexpected route." } };
+    }
+  };
+  const ui = app.init(doc, { bridge, setTimeout: () => 1, clearTimeout: () => {} });
+  assert.equal(castCalls, 1);
+
+  await doc.getElementById("refresh-button").dispatch("click");
+  assert.equal(castCalls, 2);
+  assert.equal(doc.getElementById("cast-meta").textContent, "0 nearby");
+
+  resolveInitialCast({ httpStatus: 200, body: { ok: true, actors: [{ characterId: 99, name: "Old scan", role: "present" }] } });
+  await ui.ready;
+  assert.equal(doc.getElementById("cast-meta").textContent, "0 nearby");
+  assert.match(doc.getElementById("actor-options").children[0].textContent, /No nearby CHIM NPCs found/);
+  assert.equal(doc.getElementById("refresh-button").disabled, false);
 });
 
 test("direction and player line limits are visible, codepoint based, and never truncated", async () => {

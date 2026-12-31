@@ -1,6 +1,6 @@
 # Private Conversation for CHIM 4
 
-**[Download the MO2 ZIP · v0.2.0-beta.2](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.2/private-conversation-0.2.0-beta.2.zip)** · [Install](#install) · [Play your first scene](#play-your-first-scene) · [Why is everyone staring at me](#why-is-everyone-staring-at-me)
+**[Download the MO2 ZIP · v0.2.0-beta.3](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.3/private-conversation-0.2.0-beta.3.zip)** · [Install](#install) · [Play your first scene](#play-your-first-scene) · [Why is everyone staring at me](#why-is-everyone-staring-at-me)
 
 *Part of the World of Drama-Llama.*
 
@@ -16,7 +16,7 @@ You need **CHIM 4** on the game and server, plugin API 1.x and PHP 8.4.1 or late
 
 ### MO2 and the in-game panel
 
-1. Download **[private-conversation-0.2.0-beta.2.zip](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.2/private-conversation-0.2.0-beta.2.zip)**. That’s the entire shopping list. The two checksum files are for verification. GitHub’s *Source code* archives are for people who enjoy reading PHP. I’m told there are dozens of us.
+1. Download **[private-conversation-0.2.0-beta.3.zip](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.3/private-conversation-0.2.0-beta.3.zip)**. That’s the entire shopping list. The two checksum files are for verification. GitHub’s *Source code* archives are for people who enjoy reading PHP. I’m told there are dozens of us.
 2. In Mod Organizer 2, use **Install a new mod from an archive**, select the ZIP as downloaded and enable it in the left pane. Upgrading? Replace the old PCV copy. Keep one active copy.
 3. Launch Skyrim through SKSE in MO2. Load your save and let CHIM connect. CHIM syncs the plugin to the server. There’s no ESP to tick and no second package to install.
 4. In CHIM’s in-game **Plugins** window, find **Private Conversation** and choose **Open**. If it’s missing, check **Settings → Tools → Server Plugins** in CHIM’s web interface. Look for **Enabled** and check **Problems** if it isn’t.
@@ -32,7 +32,9 @@ PrismaUI loads its page from the game’s `Data/CHIM/Plugins/private-conversatio
 
 ## Play your first scene
 
-Take two CHIM NPCs to an inn. I’ll use Twilla and Bruce. Substitute the names you actually see in **Nearby NPCs**. Bringing your own billionaire is optional.
+Take two CHIM NPCs to an inn. Open **Private Conversation** and look under **Nearby NPCs**. If you already had the panel open, click **Refresh**. You can keep your mouth shut. I finally taught my eavesdropping plugin why that might be useful.
+
+I’ll use Twilla and Bruce. Substitute the names you see in the list. Bringing your own billionaire is optional.
 
 1. Turn **Player Spectator** off in CHIM for Pair, Group or Free. To eavesdrop, leave **Include me in the scene** unchecked here in PCV. Yes, those are two different switches. I made this thing and still have to check which one I mean.
 2. Pick **Pair**, select both NPCs, choose **Exclude from turn context** for bystanders and leave **Allow CHIM actions** off. Try **4** turns and **Short** replies.
@@ -91,7 +93,7 @@ Solo is audible. A compatible **Mind Poisoning** installation can evaluate the r
 | --- | --- |
 | **Off** | PCV is waiting for a scene. Choose your cast and click **Arm scene**. |
 | **Armed**, followed by deafening silence | Choose a speaker and listener, enter a direction and start the exchange. In Solo, click **Reflect aloud**. |
-| **Nobody nearby**, especially after travelling | Bring the actors close and click **Refresh**. If CHIM hasn’t seen them here yet, let it register a nearby exchange first. A follower waiting in Riften doesn’t qualify for a table in Solitude. |
+| **Nobody nearby**, especially after travelling | Keep Skyrim in focus and unpaused, move close to the NPCs and click **Refresh**. Check that CHIM knows them. PCV won’t register a stranger just because you stood next to them in a pub. |
 | A selected NPC disappears when you arm | PCV rechecks the cast. Refresh and select the people still present. |
 | Skyrim didn’t take the turn | Return to Skyrim, unpause it and check the connection. Try the in-game panel if switching to a browser pauses your game. |
 | **CHIM completed · playback unconfirmed** | CHIM finished processing the turn. It can’t guarantee the audio reached your speakers. If you heard it, carry on. |
@@ -100,12 +102,14 @@ Solo is audible. A compatible **Mind Poisoning** installation can evaluate the r
 
 ## Under the hood
 
-PCV uses CHIM’s public plugin hooks. It checks nearby actors again at arm time. If a location or player-action report lists no NPCs, it looks back through at most 24 qualifying events for recent presence in the same place and playthrough. The cutoff is five **in-game** minutes. Party membership alone doesn’t count.
+On **Open**, **Refresh** and **Arm scene**, PCV asks the game who’s near the player via `bgl.nearby.get`. It checks up to 20 candidates, nearest first. Only loaded, living NPCs that CHIM can identify by their game reference make the list. Two guards can share a name. They should probably keep separate diaries.
+
+A live scan that finds nobody wins. If the game can’t answer, PCV checks CHIM’s recent reports for this playthrough, up to 24 events and five **in-game** minutes back. Outdoors, CHIM sometimes has no location ID. Those sightings are estimates. If the latest report says you arrived somewhere unidentified, PCV skips the crowd from your last stop. Refresh with the game running if anyone looks out of place. Party membership alone doesn’t count.
 
 For multi-NPC scenes PCV requests full CHIM turns, directs the listener and starts the next turn when CHIM reports a reply. It keeps up to 16 transcript entries and shows up to 10 recent turns. The distinction matters when an answer was generated but playback failed. Solo uses a background worker to generate one line and hand it to CHIM for speech.
 
 CHIM can hide up to 128 action names per turn. Other plugins may still supply descriptive text or offer an action PCV didn’t see. A late playback failure can also arrive after the next reply is already queued.
 
-**Why beta?** The previous build managed a live three-turn exchange on CHIM 4.0.3 with the player excluded. The same session exposed focus and playback problems. This build’s fixes passed offline PHP, UI and layout checks. A fresh in-game test of this exact build is still due.
+**Why beta?** An earlier build managed a live three-turn exchange on CHIM 4.0.3 with the player excluded. The game’s nearby scan also found followers without a word of dialogue. This build’s integration was checked offline. A fresh in-game test of the complete path is still due.
 
 [Report a problem](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/issues) with your PCV and CHIM versions, scene mode, in-game or browser panel, the exact status and the last line you actually heard. Please redact private dialogue. The llama has enough material.

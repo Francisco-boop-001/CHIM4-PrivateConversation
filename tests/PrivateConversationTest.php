@@ -45,7 +45,7 @@ final class PrivateConversationTest extends TestCase
     {
         $manifest = (new ManifestReader())->read(self::PLUGIN_DIR);
         self::assertSame('private-conversation', $manifest->id);
-        self::assertSame('0.2.0-beta.2', $manifest->version);
+        self::assertSame('0.2.0-beta.3', $manifest->version);
         self::assertSame('ingame/index.html', $manifest->ingamePage);
         self::assertSame('index.php', $manifest->page['url'] ?? null);
         self::assertSame('https://github.com/Francisco-boop-001/CHIM4-PrivateConversation', $manifest->homepage);
@@ -415,6 +415,158 @@ final class PrivateConversationTest extends TestCase
                 'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Mira', 'isDead' => false],
             ]);
             self::assertSame([], $manager->cast()['actors']);
+        }
+    }
+
+    public function testLiveCastWinsAndArmRechecksItWithoutReadingFallback(): void
+    {
+        $liveReads = 0;
+        $snapshotReads = 0;
+        $profileReads = [];
+        $context = new TestPluginContext();
+        $manager = new SceneManager($context, new SceneStore($context->saveStore()), new SoloReflector($context), null, [
+            'playthroughActive' => static fn (): bool => true,
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 100000, 'gametm' => 0],
+            'liveNearby' => static function () use (&$liveReads): array {
+                ++$liveReads;
+                return [
+                    ['characterId' => 12, 'role' => 'present', 'profile' => [
+                        'characterId' => 12, 'name' => 'Mira', 'isDead' => false, 'plugin' => '',
+                    ]],
+                    ['characterId' => 13, 'role' => 'present', 'profile' => [
+                        'characterId' => 12, 'name' => 'Wrong identity', 'isDead' => false,
+                    ]],
+                ];
+            },
+            'nearbyActors' => static function () use (&$snapshotReads): array {
+                ++$snapshotReads;
+                return ['eventId' => 1, 'gamets' => 1, 'actors' => []];
+            },
+            'getNpc' => static function (int $id) use (&$profileReads): ?array {
+                $profileReads[] = $id;
+                return $id === 13 ? ['characterId' => 13, 'name' => 'Nils', 'isDead' => false] : null;
+            },
+        ]);
+
+        $cast = $manager->cast();
+        self::assertTrue($cast['ok']);
+        self::assertNull($cast['eventId']);
+        self::assertNull($cast['gamets']);
+        self::assertSame([12, 13], array_column($cast['actors'], 'characterId'));
+        self::assertSame([13], $profileReads, 'Only the mismatched live profile should be reloaded.');
+
+        $armed = $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13]]);
+        self::assertTrue($armed['ok']);
+        self::assertSame(2, $liveReads, 'Arm must recheck the current live cast.');
+        self::assertSame(0, $snapshotReads, 'Authoritative live rows must bypass old snapshots and history.');
+    }
+
+    public function testAuthoritativeEmptyLiveCastDoesNotReuseFreshHistory(): void
+    {
+        $snapshotReads = 0;
+        $manager = new SceneManager(new TestPluginContext(), new SceneStore(new InMemoryPluginStore()), new SoloReflector(new TestPluginContext()), null, [
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 200000, 'gametm' => 0],
+            'liveNearby' => static fn (): array => [],
+            'nearbyActors' => static function () use (&$snapshotReads): array {
+                ++$snapshotReads;
+                return ['eventId' => 1, 'gamets' => 200000, 'actors' => [['characterId' => 12, 'role' => 'present']]];
+            },
+            'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Mira', 'isDead' => false],
+        ]);
+
+        self::assertSame([], $manager->cast()['actors']);
+        self::assertSame(0, $snapshotReads);
+    }
+
+    public function testLiveScannerFailureFallsBackThroughFreshMenuDialogueAnchor(): void
+    {
+        $context = new TestPluginContext();
+        $manager = new SceneManager($context, new SceneStore($context->saveStore()), new SoloReflector($context), null, [
+            'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 300000, 'gametm' => 0],
+            'liveNearby' => static function (): never { throw new RuntimeException('synthetic timeout'); },
+            'nearbyActors' => static fn (): array => ['eventId' => 50, 'gamets' => 300000, 'actors' => []],
+            'recentEvents' => static fn (): array => [
+                ['eventId' => 50, 'playthroughId' => 'pt-1', 'eventType' => 'menu_dialogue', 'gamets' => 300000, 'locationId' => 7, 'charactersPresent' => []],
+                ['eventId' => 49, 'playthroughId' => 'pt-1', 'eventType' => 'player.action', 'gamets' => 299990, 'locationId' => 7, 'charactersPresent' => [
+                    ['character_id' => 12, 'role' => 'actor'],
+                ]],
+            ],
+            'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Mira', 'isDead' => false],
+        ]);
+
+        $cast = $manager->cast();
+        self::assertSame(50, $cast['eventId']);
+        self::assertSame(300000, $cast['gamets']);
+        self::assertSame([12], array_column($cast['actors'], 'characterId'));
+    }
+
+    public function testOutdoorHistoryFallbackRequiresSameNullLocationAndRejectsTravelBoundary(): void
+    {
+        $baseEvents = [
+            ['eventId' => 80, 'playthroughId' => 'pt-1', 'eventType' => 'npc.action', 'gamets' => 400000, 'locationId' => null, 'charactersPresent' => []],
+            ['eventId' => 79, 'playthroughId' => 'pt-1', 'eventType' => 'player.action', 'gamets' => 399990, 'locationId' => null, 'charactersPresent' => [
+                ['character_id' => 12, 'role' => 'present'],
+            ]],
+        ];
+        $context = new TestPluginContext();
+        $makeManager = static function (array $events) use ($context): SceneManager {
+            return new SceneManager($context, new SceneStore(new InMemoryPluginStore()), new SoloReflector($context), null, [
+                'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 400000, 'gametm' => 0],
+                'liveNearby' => static fn (): ?array => null,
+                'nearbyActors' => static fn (): array => ['eventId' => $events[0]['eventId'], 'gamets' => $events[0]['gamets'], 'actors' => []],
+                'recentEvents' => static fn (): array => $events,
+                'getNpc' => static fn (int $id): array => ['characterId' => $id, 'name' => 'Mira', 'isDead' => false],
+            ]);
+        };
+
+        self::assertSame([12], array_column($makeManager($baseEvents)->cast()['actors'], 'characterId'));
+        $baseEvents[1]['locationId'] = 7;
+        self::assertSame([], array_column($makeManager($baseEvents)->cast()['actors'], 'characterId'), 'A non-null location after an outdoor anchor is a travel boundary.');
+
+        $arrivalEvents = [
+            ['eventId' => 82, 'playthroughId' => 'pt-1', 'eventType' => 'location', 'gamets' => 400000, 'locationId' => null, 'charactersPresent' => []],
+            ['eventId' => 81, 'playthroughId' => 'pt-1', 'eventType' => 'player.action', 'gamets' => 399990, 'locationId' => null, 'charactersPresent' => [
+                ['character_id' => 12, 'role' => 'present'],
+            ]],
+        ];
+        self::assertSame([], array_column($makeManager($arrivalEvents)->cast()['actors'], 'characterId'), 'A fresh outdoor arrival must not recover actors from before travel.');
+    }
+
+    public function testCastRejectsSaveSwitchDuringLiveAndFallbackReads(): void
+    {
+        foreach (['live', 'snapshot', 'profile'] as $switchAt) {
+            $activePlaythroughId = 'pt-1';
+            $snapshotReads = 0;
+            $profileReads = 0;
+            $context = new TestPluginContext();
+            $manager = new SceneManager($context, new SceneStore($context->saveStore()), new SoloReflector($context), null, [
+                'playthrough' => static function () use (&$activePlaythroughId): array { return ['id' => $activePlaythroughId, 'gamets' => 600000, 'gametm' => 0]; },
+                'liveNearby' => static function () use (&$activePlaythroughId, $switchAt): array {
+                    if ($switchAt === 'live') {
+                        $activePlaythroughId = 'pt-2';
+                        return [['characterId' => 12, 'role' => 'present']];
+                    }
+                    throw new RuntimeException('synthetic timeout');
+                },
+                'nearbyActors' => static function () use (&$activePlaythroughId, &$snapshotReads, $switchAt): array {
+                    ++$snapshotReads;
+                    if ($switchAt === 'snapshot') {
+                        $activePlaythroughId = 'pt-2';
+                    }
+                    return ['eventId' => 60, 'gamets' => 600000, 'actors' => [['characterId' => 12, 'role' => 'present']]];
+                },
+                'getNpc' => static function (int $id) use (&$activePlaythroughId, &$profileReads, $switchAt): array {
+                    ++$profileReads;
+                    if ($switchAt === 'profile') {
+                        $activePlaythroughId = 'pt-2';
+                    }
+                    return ['characterId' => $id, 'name' => 'Mira', 'isDead' => false];
+                },
+            ]);
+
+            self::assertSame('cast_unavailable', $manager->cast()['error'], "A save switch during {$switchAt} must reject this cast.");
+            self::assertSame($switchAt === 'live' ? 0 : 1, $snapshotReads);
+            self::assertSame($switchAt === 'snapshot' ? 0 : 1, $profileReads);
         }
     }
 
@@ -892,7 +1044,7 @@ final class TestPluginContext implements PluginContext
     }
 
     public function id(): string { return Plugin::ID; }
-    public function version(): string { return '0.2.0-beta.2'; }
+    public function version(): string { return '0.2.0-beta.3'; }
     public function setting(string $name): mixed { return null; }
     public function log(int $level, string $message): void {}
     public function npcData(int $characterId): array { return []; }

@@ -31,7 +31,7 @@ final class SceneManager
 
     /**
      * @param (Closure(): int)|null $clock
-     * @param array<string, mixed>|null $overrides Optional test callables: playthroughActive, spectatorEnabled, playthrough, nearbyActors, recentEvents, getNpc.
+     * @param array<string, mixed>|null $overrides Optional test callables: playthroughActive, spectatorEnabled, playthrough, liveNearby, recentEvents, getNpc.
      */
     public function __construct(
         private readonly PluginContext $context,
@@ -90,6 +90,35 @@ final class SceneManager
     /** @return array<string, mixed> */
     public function cast(): array
     {
+        $active = $this->readPlaythrough();
+        if (!$active['available']) {
+            return ['ok' => false, 'error' => 'cast_unavailable', 'message' => 'Could not confirm the active playthrough.'];
+        }
+        $playthrough = $active['playthrough'];
+        if (!is_array($playthrough)) {
+            return ['ok' => true, 'eventId' => null, 'gamets' => null, 'actors' => []];
+        }
+
+        try {
+            $liveRows = isset($this->overrides['liveNearby'])
+                ? ($this->overrides['liveNearby'])()
+                : ($this->overrides === null ? LiveNearby::rows($this->context) : null);
+        } catch (Throwable) {
+            $liveRows = null;
+        }
+        if (is_array($liveRows) && array_is_list($liveRows)) {
+            $actors = $this->castActors($liveRows, true);
+            if ($this->confirmPlaythrough($playthrough['id']) === null) {
+                return ['ok' => false, 'error' => 'cast_unavailable', 'message' => 'The active playthrough changed while reading the cast.'];
+            }
+            return [
+                'ok' => true,
+                'eventId' => null,
+                'gamets' => null,
+                'actors' => $actors,
+            ];
+        }
+
         try {
             $nearby = isset($this->overrides['nearbyActors'])
                 ? ($this->overrides['nearbyActors'])()
@@ -97,17 +126,11 @@ final class SceneManager
         } catch (Throwable) {
             return ['ok' => false, 'error' => 'cast_unavailable', 'message' => 'Could not read nearby actors.'];
         }
+        $playthrough = $this->confirmPlaythrough($playthrough['id']);
+        if ($playthrough === null) {
+            return ['ok' => false, 'error' => 'cast_unavailable', 'message' => 'The active playthrough changed while reading the cast.'];
+        }
         if (!is_array($nearby)) {
-            return ['ok' => true, 'eventId' => null, 'gamets' => null, 'actors' => []];
-        }
-        try {
-            $playthrough = isset($this->overrides['playthrough'])
-                ? ($this->overrides['playthrough'])()
-                : $this->context->core()->playthrough();
-        } catch (Throwable) {
-            return ['ok' => false, 'error' => 'cast_unavailable', 'message' => 'Could not confirm the active playthrough.'];
-        }
-        if (!is_array($playthrough) || !is_string($playthrough['id'] ?? null) || !is_int($playthrough['gamets'] ?? null)) {
             return ['ok' => true, 'eventId' => null, 'gamets' => null, 'actors' => []];
         }
 
@@ -120,6 +143,9 @@ final class SceneManager
             $actors = $this->castActors($this->recoverCastRows($nearby, $playthrough));
         }
 
+        if ($this->confirmPlaythrough($playthrough['id']) === null) {
+            return ['ok' => false, 'error' => 'cast_unavailable', 'message' => 'The active playthrough changed while reading the cast.'];
+        }
         return [
             'ok' => true,
             'eventId' => is_int($nearby['eventId'] ?? null) ? $nearby['eventId'] : null,
@@ -128,8 +154,33 @@ final class SceneManager
         ];
     }
 
+    /** @return array{available: bool, playthrough: array<string, mixed>|null} */
+    private function readPlaythrough(): array
+    {
+        try {
+            $playthrough = isset($this->overrides['playthrough'])
+                ? ($this->overrides['playthrough'])()
+                : $this->context->core()->playthrough();
+        } catch (Throwable) {
+            return ['available' => false, 'playthrough' => null];
+        }
+        if (!is_array($playthrough) || !is_string($playthrough['id'] ?? null) || !is_int($playthrough['gamets'] ?? null)) {
+            return ['available' => true, 'playthrough' => null];
+        }
+
+        return ['available' => true, 'playthrough' => $playthrough];
+    }
+
+    /** @return array<string, mixed>|null */
+    private function confirmPlaythrough(string $expectedId): ?array
+    {
+        $active = $this->readPlaythrough();
+        $playthrough = $active['playthrough'];
+        return $active['available'] && is_array($playthrough) && $playthrough['id'] === $expectedId ? $playthrough : null;
+    }
+
     /** @param list<array<string, mixed>> $rows @return list<array{characterId: int, name: string, role: string}> */
-    private function castActors(array $rows): array
+    private function castActors(array $rows, bool $trustedLiveProfiles = false): array
     {
         $actors = [];
         foreach ($rows as $row) {
@@ -137,12 +188,19 @@ final class SceneManager
                 continue;
             }
             $id = $row['characterId'];
-            try {
-                $profile = isset($this->overrides['getNpc'])
-                    ? ($this->overrides['getNpc'])($id)
-                    : $this->context->core()->npcs()->get($id);
-            } catch (Throwable) {
-                $profile = null;
+            $profile = $trustedLiveProfiles
+                && is_array($row['profile'] ?? null)
+                && ($row['profile']['characterId'] ?? null) === $id
+                ? $row['profile']
+                : null;
+            if ($profile === null) {
+                try {
+                    $profile = isset($this->overrides['getNpc'])
+                        ? ($this->overrides['getNpc'])($id)
+                        : $this->context->core()->npcs()->get($id);
+                } catch (Throwable) {
+                    $profile = null;
+                }
             }
             if (!is_array($profile) || ($profile['isDead'] ?? null) !== false) {
                 continue;
@@ -180,16 +238,17 @@ final class SceneManager
         $latest = is_array($events) && array_is_list($events) ? ($events[0] ?? null) : null;
         if (!is_array($latest)
             || ($latest['eventId'] ?? null) !== $nearby['eventId']
-            || !in_array($latest['eventType'] ?? null, ['location', 'player.action'], true)
+            || !in_array($latest['eventType'] ?? null, ['location', 'player.action', 'menu_dialogue', 'npc.action'], true)
             || ($latest['playthroughId'] ?? null) !== $playthrough['id']
-            || !is_int($latest['locationId'] ?? null)
-            || $latest['locationId'] < 1
+            || !array_key_exists('locationId', $latest)
+            || ($latest['locationId'] !== null && (!is_int($latest['locationId']) || $latest['locationId'] < 1))
             || !is_int($latest['gamets'] ?? null)) {
             return [];
         }
 
         if ($playthrough['gamets'] < $latest['gamets']
-            || $playthrough['gamets'] - $latest['gamets'] > self::CAST_HISTORY_MAX_AGE_GAMETS) {
+            || $playthrough['gamets'] - $latest['gamets'] > self::CAST_HISTORY_MAX_AGE_GAMETS
+            || ($latest['eventType'] === 'location' && $latest['locationId'] === null)) {
             return [];
         }
 
@@ -198,7 +257,8 @@ final class SceneManager
                 || ($event['playthroughId'] ?? null) !== $latest['playthroughId']
                 || !is_int($event['eventId'] ?? null)
                 || $event['eventId'] >= $latest['eventId']
-                || ($event['locationId'] ?? null) !== $latest['locationId']
+                || !array_key_exists('locationId', $event)
+                || $event['locationId'] !== $latest['locationId']
                 || !is_int($event['gamets'] ?? null)
                 || $event['gamets'] > $playthrough['gamets']
                 || $playthrough['gamets'] - $event['gamets'] > self::CAST_HISTORY_MAX_AGE_GAMETS) {
@@ -211,6 +271,7 @@ final class SceneManager
                     $snapshotRows[$id] = ['characterId' => $id, 'role' => is_string($present['role'] ?? null) ? $present['role'] : 'present'];
                 }
             }
+
             if ($snapshotRows !== []) {
                 return array_values($snapshotRows);
             }

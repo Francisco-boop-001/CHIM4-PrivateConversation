@@ -119,6 +119,7 @@
       spectatorEnabled: null,
       playthroughActive: true
     };
+    let refreshSequence = 0;
     let castActors = [];
     let selectedActorIds = new Set();
     let pollTimer = null;
@@ -176,14 +177,16 @@
       }
     }
 
-    function renderCast() {
+    function renderCast(scanUnavailable) {
       el.actors.innerHTML = "";
       const validIds = new Set(castActors.map(function (a) { return a.characterId; }));
       selectedActorIds = new Set(Array.from(selectedActorIds).filter(function (id) { return validIds.has(id); }));
       if (castActors.length === 0) {
         const empty = doc.createElement("p");
         empty.className = "muted";
-        empty.textContent = "No nearby NPCs reported yet. Speak once or move near an NPC, then click Refresh.";
+        empty.textContent = scanUnavailable
+          ? "Nearby NPC scan is unavailable. Click Refresh to try again."
+          : "No nearby CHIM NPCs found. Move closer to an NPC and click Refresh to scan again.";
         el.actors.appendChild(empty);
         syncModeControls();
         return;
@@ -469,30 +472,33 @@
     }
 
     async function refreshAll() {
+      const sequence = ++refreshSequence;
       showNotice("");
       const [castRes, statusRes] = await Promise.all([api("GET", "cast"), api("GET", "status")]);
+      if (sequence !== refreshSequence) return;
       let castError = null;
-      if (castRes && castRes.ok) {
-        castActors = Array.isArray(castRes.actors) ? castRes.actors : [];
+      if (castRes && castRes.ok && Array.isArray(castRes.actors)) {
+        castActors = castRes.actors;
         if (el.castMeta) {
           el.castMeta.textContent = castActors.length + " nearby";
         }
-        renderCast();
+        renderCast(false);
       } else {
         castActors = [];
         selectedActorIds.clear();
         if (el.castMeta) el.castMeta.textContent = "Unavailable";
-        renderCast();
-        castError = castRes && castRes.message;
+        renderCast(true);
+        castError = castRes && typeof castRes.message === "string"
+          ? castRes.message
+          : "Nearby NPC scan returned an invalid response.";
       }
       if (statusRes && statusRes.ok) {
         state = statusRes;
         renderStatus();
-      } else if (statusRes && statusRes.message) {
-        showNotice(statusRes.message, "error");
       }
-      if (castError && !(statusRes && statusRes.message)) {
-        showNotice(castError, "error");
+      const errors = [castError, statusRes && !statusRes.ok && statusRes.message].filter(Boolean);
+      if (errors.length > 0) {
+        showNotice(errors.join(" "), "error");
       }
     }
 

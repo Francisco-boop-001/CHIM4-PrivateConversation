@@ -7,6 +7,7 @@ use Chim\Managers\PluginManager\Api\Payload\DialogueReplyCompletedEvent;
 use Chim\Managers\PluginManager\Api\Payload\TurnCompletedEvent;
 use Chim\Managers\PluginManager\Api\GameNotConnectedException;
 use Chim\Managers\PluginManager\Api\PluginContext;
+use Chim\Managers\PluginManager\Api\TurnKind;
 use Closure;
 use Throwable;
 
@@ -19,7 +20,7 @@ final class SceneManager
         'free' => [2, 6],
     ];
 
-    public const ACTIVE_TURN_TTL_SECONDS = 150;
+    public const ACTIVE_TURN_TTL_SECONDS = 300;
     public const SOLO_CLAIM_TTL_SECONDS = 90;
 
     private const CAST_EVENT_TYPES = ['dialogue', 'ambient_dialogue', 'menu_dialogue', 'location', 'npc.action', 'player.action'];
@@ -82,7 +83,7 @@ final class SceneManager
             'scene' => $state['scene'],
             'activeTurn' => $this->publicActiveTurn($state['activeTurn']),
             'pendingSolo' => $state['pendingSolo'],
-            'recentTurns' => $state['recentTurns'],
+            'recentTurns' => $this->publicRecentTurns($state['recentTurns']),
             'transcriptCount' => count($state['transcript']),
         ];
     }
@@ -466,6 +467,12 @@ final class SceneManager
             $state['pendingSolo'] = null;
         }
         $state['transcript'] = [];
+        foreach ($state['recentTurns'] as &$recent) {
+            if (is_array($recent)) {
+                unset($recent['_sceneId'], $recent['_asPlayer'], $recent['_speakerId']);
+            }
+        }
+        unset($recent);
         try {
             $this->store->save($state);
         } catch (Throwable) {
@@ -508,36 +515,93 @@ final class SceneManager
 
     public function onReplyCompleted(DialogueReplyCompletedEvent $event): void
     {
-        if ($event->turnId === null) {
+        if ($event->turnId === null || $event->turnKind() !== TurnKind::PLUGIN_TURN) {
             return;
         }
         try {
             $state = $this->store->load();
-            $active = $state['activeTurn'];
-            $scene = $state['scene'];
-            if (!is_array($active) || ($active['turnId'] ?? null) !== $event->turnId) {
+            $recentIndex = $this->recentTurnIndex($state, $event->turnId);
+            if ($recentIndex === null) {
                 return;
             }
 
-            if (is_string($active['asPlayer'] ?? null) && trim($active['asPlayer']) !== '') {
-                SceneStore::appendTranscript($state, 'Player', (string) $active['speakerName'], $active['asPlayer'], $event->turnId);
+            $recent = $state['recentTurns'][$recentIndex];
+            $active = $state['activeTurn'];
+            $activeMatches = is_array($active) && ($active['turnId'] ?? null) === $event->turnId;
+            $speakerId = $activeMatches ? ($active['speakerId'] ?? null) : ($recent['_speakerId'] ?? null);
+            if (!is_int($speakerId) || $event->npcCharacterId !== $speakerId) {
+                return;
             }
-            SceneStore::appendTranscript(
-                $state,
-                (string) $active['speakerName'],
-                (string) $active['listenerName'],
-                $event->text,
-                $event->turnId
-            );
-            $this->updateRecentTurn($state, $event->turnId, null, null, $event->text);
 
-            $shouldContinue = $state['phase'] === 'armed'
-                && is_array($scene)
+            $this->expireConversationTurn($state, $event->turnId);
+            $active = $state['activeTurn'];
+            $activeMatches = is_array($active) && ($active['turnId'] ?? null) === $event->turnId;
+            $recent = $state['recentTurns'][$recentIndex];
+            $scene = $state['scene'];
+            $turnSceneId = $activeMatches ? ($active['sceneId'] ?? null) : ($recent['_sceneId'] ?? null);
+            $sameScene = is_array($scene)
+                && is_string($turnSceneId)
+                && ($scene['id'] ?? null) === $turnSceneId;
+            $recentStatus = $recent['status'] ?? null;
+            $canRecord = in_array($recentStatus, ['queued', TurnCompletedEvent::SPOKEN], true)
+                || ($recentStatus === 'expired' && ($recent['reason'] ?? null) === 'timeout');
+            if (!$sameScene || !$canRecord) {
+                return;
+            }
+            if (!$activeMatches
+                && (!is_string($recent['_sceneId'] ?? null)
+                    || !is_string($event->playthroughId)
+                    || $this->confirmPlaythrough($event->playthroughId) === null)) {
+                return;
+            }
+
+            $speakerName = $activeMatches
+                ? (string) ($active['speakerName'] ?? 'NPC')
+                : (string) ($recent['speaker'] ?? 'NPC');
+            $listenerName = $activeMatches
+                ? (string) ($active['listenerName'] ?? 'NPC')
+                : (string) ($recent['listener'] ?? 'NPC');
+            $asPlayer = $activeMatches ? ($active['asPlayer'] ?? null) : ($recent['_asPlayer'] ?? null);
+
+            if ($activeMatches) {
+                if (is_string($asPlayer) && trim($asPlayer) !== '') {
+                    SceneStore::appendTranscript($state, 'Player', $speakerName, $asPlayer, $event->turnId);
+                }
+                SceneStore::appendTranscript($state, $speakerName, $listenerName, $event->text, $event->turnId);
+            } else {
+                $batch = ['transcript' => []];
+                if (is_string($asPlayer) && trim($asPlayer) !== '') {
+                    SceneStore::appendTranscript($batch, 'Player', $speakerName, $asPlayer, $event->turnId);
+                }
+                SceneStore::appendTranscript($batch, $speakerName, $listenerName, $event->text, $event->turnId);
+
+                $laterTurnIds = array_values(array_filter(
+                    array_column(array_slice($state['recentTurns'], $recentIndex + 1), 'turnId'),
+                    static fn (mixed $id): bool => is_string($id),
+                ));
+                $insertAt = count($state['transcript']);
+                foreach ($state['transcript'] as $index => $line) {
+                    if (in_array($line['turnId'] ?? null, $laterTurnIds, true)) {
+                        $insertAt = $index;
+                        break;
+                    }
+                }
+                array_splice($state['transcript'], $insertAt, 0, $batch['transcript']);
+                $state['transcript'] = array_slice($state['transcript'], -SceneStore::MAX_TRANSCRIPT);
+            }
+
+            $this->updateRecentTurn($state, $event->turnId, null, null, $event->text);
+            $this->clearLateTurn($state, $event->turnId);
+
+            $shouldContinue = $activeMatches
+                && $state['phase'] === 'armed'
                 && (int) ($active['autoRemaining'] ?? 0) > 0
                 && (int) ($active['listenerId'] ?? 0) > 0;
 
             if (!$shouldContinue) {
-                $state['activeTurn'] = null;
+                if ($activeMatches) {
+                    $state['activeTurn'] = null;
+                }
                 $this->store->save($state);
                 return;
             }
@@ -615,20 +679,26 @@ final class SceneManager
     {
         try {
             $state = $this->store->load();
+            $expired = $this->expireConversationTurn($state, $event->turnId);
             $changed = $this->updateRecentTurn($state, $event->turnId, $event->status, $event->reason);
-            if ($event->status !== TurnCompletedEvent::SPOKEN) {
+            $recentIndex = $this->recentTurnIndex($state, $event->turnId);
+            $finalStatus = $recentIndex === null
+                ? $event->status
+                : ($state['recentTurns'][$recentIndex]['status'] ?? $event->status);
+            if ($finalStatus !== TurnCompletedEvent::SPOKEN) {
                 $transcript = $state['transcript'];
                 $state['transcript'] = array_values(array_filter(
                     $transcript,
                     static fn (array $line): bool => ($line['turnId'] ?? null) !== $event->turnId,
                 ));
                 $changed = $changed || count($state['transcript']) !== count($transcript);
+                $changed = $this->clearLateTurn($state, $event->turnId) || $changed;
                 if (is_array($state['activeTurn']) && ($state['activeTurn']['turnId'] ?? null) === $event->turnId) {
                     $state['activeTurn'] = null;
                     $changed = true;
                 }
             }
-            if ($changed) {
+            if ($changed || $expired) {
                 $this->store->save($state);
             }
         } catch (Throwable) {
@@ -994,14 +1064,13 @@ final class SceneManager
         if (is_array($state['activeTurn'])) {
             $startedAt = (int) ($state['activeTurn']['startedAt'] ?? 0);
             if ($startedAt > 0 && ($now - $startedAt) >= self::ACTIVE_TURN_TTL_SECONDS) {
-                $this->updateRecentTurn(
-                    $state,
-                    is_string($state['activeTurn']['turnId'] ?? null) ? $state['activeTurn']['turnId'] : null,
-                    'expired',
-                    'timeout',
-                );
-                $state['activeTurn'] = null;
-                $changed = true;
+                $turnId = $state['activeTurn']['turnId'] ?? null;
+                if (is_string($turnId)) {
+                    $changed = $this->expireConversationTurn($state, $turnId) || $changed;
+                } else {
+                    $state['activeTurn'] = null;
+                    $changed = true;
+                }
             }
         }
 
@@ -1015,6 +1084,98 @@ final class SceneManager
         }
 
         return $changed;
+    }
+
+    /**
+     * Expire only the matching active turn so a late callback cannot touch a newer turn.
+     *
+     * @param array<string, mixed> $state
+     */
+    private function expireConversationTurn(array &$state, string $turnId): bool
+    {
+        $active = $state['activeTurn'];
+        if (!is_array($active) || ($active['turnId'] ?? null) !== $turnId) {
+            return false;
+        }
+
+        $startedAt = (int) ($active['startedAt'] ?? 0);
+        if ($startedAt <= 0 || (($this->clock)() - $startedAt) < self::ACTIVE_TURN_TTL_SECONDS) {
+            return false;
+        }
+
+        $recentIndex = $this->recentTurnIndex($state, $turnId);
+        if ($recentIndex !== null) {
+            $recent = &$state['recentTurns'][$recentIndex];
+            $sceneId = $active['sceneId'] ?? null;
+            if (is_string($sceneId)
+                && is_array($state['scene'])
+                && ($state['scene']['id'] ?? null) === $sceneId) {
+                $recent['_sceneId'] = $sceneId;
+                if (is_int($active['speakerId'] ?? null)) {
+                    $recent['_speakerId'] = $active['speakerId'];
+                }
+                if (is_string($active['asPlayer'] ?? null) && trim($active['asPlayer']) !== '') {
+                    $recent['_asPlayer'] = $active['asPlayer'];
+                } else {
+                    unset($recent['_asPlayer']);
+                }
+            }
+            $alreadySpoken = ($recent['status'] ?? null) === TurnCompletedEvent::SPOKEN;
+            unset($recent);
+            if (!$alreadySpoken) {
+                $this->updateRecentTurn($state, $turnId, 'expired', 'timeout');
+            }
+        }
+
+        $state['activeTurn'] = null;
+        return true;
+    }
+
+    /**
+     * @param array<string, mixed> $state
+     * @return int|null
+     */
+    private function recentTurnIndex(array $state, string $turnId): ?int
+    {
+        foreach ($state['recentTurns'] as $index => $entry) {
+            if (is_array($entry) && ($entry['turnId'] ?? null) === $turnId) {
+                return $index;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $state
+     */
+    private function clearLateTurn(array &$state, string $turnId): bool
+    {
+        $recentIndex = $this->recentTurnIndex($state, $turnId);
+        if ($recentIndex === null) {
+            return false;
+        }
+
+        $changed = false;
+        foreach (['_sceneId', '_asPlayer', '_speakerId'] as $field) {
+            if (array_key_exists($field, $state['recentTurns'][$recentIndex])) {
+                unset($state['recentTurns'][$recentIndex][$field]);
+                $changed = true;
+            }
+        }
+        return $changed;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $recentTurns
+     * @return list<array<string, mixed>>
+     */
+    private function publicRecentTurns(array $recentTurns): array
+    {
+        $publicFields = array_fill_keys(['turnId', 'mode', 'speaker', 'listener', 'status', 'reason', 'line', 'at'], true);
+        return array_map(
+            static fn (array $turn): array => array_intersect_key($turn, $publicFields),
+            $recentTurns,
+        );
     }
 
     /**
@@ -1081,11 +1242,18 @@ final class SceneManager
         foreach ($state['recentTurns'] as &$entry) {
             if (is_array($entry) && ($entry['turnId'] ?? null) === $turnId) {
                 $updated = false;
-                if ($status !== null && ($entry['status'] ?? null) !== $status) {
-                    $entry['status'] = $status;
-                    $updated = true;
-                }
-                if ($reason !== null && ($entry['reason'] ?? null) !== $reason) {
+                $entryStatus = $entry['status'] ?? null;
+                $localTimeout = $entryStatus === TurnCompletedEvent::EXPIRED && ($entry['reason'] ?? null) === 'timeout';
+                if ($status !== null && ($entryStatus === 'queued' || $localTimeout)) {
+                    if ($entryStatus !== $status || ($entry['reason'] ?? null) !== $reason) {
+                        $entry['status'] = $status;
+                        $entry['reason'] = $reason;
+                        $updated = true;
+                    }
+                } elseif ($status === null
+                    && $reason !== null
+                    && $entryStatus === 'queued'
+                    && ($entry['reason'] ?? null) !== $reason) {
                     $entry['reason'] = $reason;
                     $updated = true;
                 }

@@ -45,7 +45,7 @@ final class PrivateConversationTest extends TestCase
     {
         $manifest = (new ManifestReader())->read(self::PLUGIN_DIR);
         self::assertSame('private-conversation', $manifest->id);
-        self::assertSame('0.2.0-beta.3', $manifest->version);
+        self::assertSame('0.2.0-beta.4', $manifest->version);
         self::assertSame('ingame/index.html', $manifest->ingamePage);
         self::assertSame('index.php', $manifest->page['url'] ?? null);
         self::assertSame('https://github.com/Francisco-boop-001/CHIM4-PrivateConversation', $manifest->homepage);
@@ -243,6 +243,205 @@ final class PrivateConversationTest extends TestCase
         self::assertNull($manager->status()['activeTurn']);
         self::assertSame(4, $manager->status()['transcriptCount']);
         self::assertNotNull($hooks);
+    }
+
+    public function testStatusAt154SecondsKeepsPairTurnAndLateReplyStartsNextTurn(): void
+    {
+        $now = 1000;
+        [$context, $manager] = $this->makeConversationRig(static function () use (&$now): int { return $now; });
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'maxTurns' => 2]);
+        $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Ask about the bridge.']);
+        $firstTurnId = $context->gameService->turns[0]['turnId'];
+
+        $now += 154;
+        self::assertSame($firstTurnId, $manager->status()['activeTurn']['turnId'] ?? null);
+        $manager->onReplyCompleted(new DialogueReplyCompletedEvent(
+            'r-late', 'pt-1', null, 12, 'The bridge is clear.', [], 1, TurnKind::PLUGIN_TURN, $firstTurnId
+        ));
+
+        self::assertCount(2, $context->gameService->turns);
+        self::assertSame('turn-2', $manager->status()['activeTurn']['turnId']);
+        self::assertSame(1, $manager->status()['transcriptCount']);
+        self::assertSame([
+            ['speaker' => 'Mira', 'listener' => 'Nils', 'text' => 'The bridge is clear.', 'turnId' => $firstTurnId],
+        ], $context->store->get(SceneStore::KEY)['transcript']);
+    }
+
+    public function testLateTimedOutPairReplyAndSpokenCompletionSettleOnceInEitherOrder(): void
+    {
+        foreach (['reply_first', 'spoken_first', 'callback_first'] as $order) {
+            $now = 1000;
+            [$context, $manager] = $this->makeConversationRig(static function () use (&$now): int { return $now; });
+            $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'includePlayer' => true, 'maxTurns' => 4]);
+            $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Keep watch.']);
+            $turnId = $context->gameService->turns[0]['turnId'];
+
+            $now += 300;
+            if ($order !== 'callback_first') {
+                $timedOut = $manager->status();
+                self::assertSame('expired', $timedOut['recentTurns'][0]['status']);
+                self::assertSame('timeout', $timedOut['recentTurns'][0]['reason']);
+                self::assertNull($timedOut['recentTurns'][0]['line']);
+                self::assertStringNotContainsString('Keep watch.', json_encode($timedOut['recentTurns'], JSON_THROW_ON_ERROR));
+                foreach ([
+                    new DialogueReplyCompletedEvent('r-late', 'pt-foreign', null, 12, 'Wrong playthrough.', [], 1, TurnKind::PLUGIN_TURN, $turnId),
+                    new DialogueReplyCompletedEvent('r-late', 'pt-1', null, 13, 'Wrong actor.', [], 1, TurnKind::PLUGIN_TURN, $turnId),
+                    new DialogueReplyCompletedEvent('r-late', 'pt-1', null, 12, 'Wrong turn kind.', [], 1, TurnKind::PLAYER, $turnId),
+                ] as $mismatchedReply) {
+                    $manager->onReplyCompleted($mismatchedReply);
+                }
+                $afterMismatches = $manager->status();
+                self::assertSame('expired', $afterMismatches['recentTurns'][0]['status']);
+                self::assertSame('timeout', $afterMismatches['recentTurns'][0]['reason']);
+                self::assertNull($afterMismatches['recentTurns'][0]['line']);
+                self::assertSame(0, $afterMismatches['transcriptCount']);
+            }
+
+            $reply = new DialogueReplyCompletedEvent(
+                'r-late', 'pt-1', null, 12, 'The bridge is clear.', [], 1, TurnKind::PLUGIN_TURN, $turnId
+            );
+            $spoken = new TurnCompletedEvent(
+                'pt-1', $turnId, 'start_turn', 'full', 12, null, TurnCompletedEvent::SPOKEN, null, '2026-12-28T00:05:00Z'
+            );
+            if ($order === 'spoken_first') {
+                $manager->onTurnCompleted($spoken);
+                $manager->onReplyCompleted($reply);
+            } else {
+                $manager->onReplyCompleted($reply);
+                $manager->onTurnCompleted($spoken);
+            }
+            $manager->onReplyCompleted(new DialogueReplyCompletedEvent(
+                'r-late', 'pt-1', null, 12, 'A conflicting duplicate line.', [], 1, TurnKind::PLUGIN_TURN, $turnId
+            ));
+
+            $status = $manager->status();
+            self::assertCount(1, $context->gameService->turns, $order);
+            self::assertNull($status['activeTurn'], $order);
+            self::assertSame('spoken', $status['recentTurns'][0]['status'], $order);
+            self::assertNull($status['recentTurns'][0]['reason'], $order);
+            self::assertSame('The bridge is clear.', $status['recentTurns'][0]['line'], $order);
+            self::assertSame(2, $status['transcriptCount'], $order);
+            self::assertSame([
+                ['speaker' => 'Player', 'listener' => 'Mira', 'text' => 'Keep watch.', 'turnId' => $turnId],
+                ['speaker' => 'Mira', 'listener' => 'Nils', 'text' => 'The bridge is clear.', 'turnId' => $turnId],
+            ], $context->store->get(SceneStore::KEY)['transcript'], $order);
+        }
+    }
+
+    public function testLateTimedOutNotPlayedReplyKeepsFailureAndNeverEntersTranscript(): void
+    {
+        foreach (['reply_first', 'failed_first'] as $order) {
+            $now = 1000;
+            [$context, $manager] = $this->makeConversationRig(static function () use (&$now): int { return $now; });
+            $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'includePlayer' => true, 'maxTurns' => 4]);
+            $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Keep watch.']);
+            $turnId = $context->gameService->turns[0]['turnId'];
+            $now += 300;
+            $manager->status();
+
+            $reply = new DialogueReplyCompletedEvent(
+                'r-late', 'pt-1', null, 12, 'The line was generated but not played.', [], 1, TurnKind::PLUGIN_TURN, $turnId
+            );
+            $failed = new TurnCompletedEvent(
+                'pt-1', $turnId, 'start_turn', 'full', 12, null, TurnCompletedEvent::FAILED, 'not_played', '2026-12-28T00:05:00Z'
+            );
+            if ($order === 'reply_first') {
+                $manager->onReplyCompleted($reply);
+                $manager->onTurnCompleted($failed);
+            } else {
+                $manager->onTurnCompleted($failed);
+                $manager->onReplyCompleted($reply);
+            }
+
+            $status = $manager->status();
+            self::assertCount(1, $context->gameService->turns, $order);
+            self::assertNull($status['activeTurn'], $order);
+            self::assertSame('failed', $status['recentTurns'][0]['status'], $order);
+            self::assertSame('not_played', $status['recentTurns'][0]['reason'], $order);
+            self::assertSame(0, $status['transcriptCount'], $order);
+            self::assertSame([], $context->store->get(SceneStore::KEY)['transcript'], $order);
+        }
+    }
+
+    public function testLateTimedOutPairEventsCannotCrossEndRearmOrReplaceNewerTurn(): void
+    {
+        $playerLine = 'PRIVATE PLAYER LINE CLEARED ON END';
+        $now = 1000;
+        [$context, $manager] = $this->makeConversationRig(static function () use (&$now): int { return $now; });
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'includePlayer' => true, 'maxTurns' => 4]);
+        $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => $playerLine]);
+        $oldTurnId = $context->gameService->turns[0]['turnId'];
+        $now += 300;
+        $manager->status();
+
+        $manager->end();
+        $oldReply = new DialogueReplyCompletedEvent(
+            'r-old', 'pt-1', null, 12, 'A late old reply.', [], 1, TurnKind::PLUGIN_TURN, $oldTurnId
+        );
+        $manager->onReplyCompleted($oldReply);
+        $ended = $manager->status();
+        self::assertSame('off', $ended['phase']);
+        self::assertNull($ended['scene']);
+        self::assertNull($ended['recentTurns'][0]['line']);
+        self::assertSame(0, $ended['transcriptCount']);
+        self::assertStringNotContainsString($playerLine, json_encode($context->store->get(SceneStore::KEY), JSON_THROW_ON_ERROR));
+
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'maxTurns' => 4]);
+        $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'New scene.']);
+        $newTurnId = $context->gameService->turns[1]['turnId'];
+        $manager->onReplyCompleted($oldReply);
+        $manager->onTurnCompleted(new TurnCompletedEvent(
+            'pt-1', $oldTurnId, 'start_turn', 'full', 12, null, TurnCompletedEvent::SPOKEN, null, '2026-12-28T00:05:00Z'
+        ));
+
+        $status = $manager->status();
+        self::assertCount(2, $context->gameService->turns);
+        self::assertSame($newTurnId, $status['activeTurn']['turnId']);
+        self::assertSame(1, count($status['recentTurns']));
+        self::assertSame('queued', $status['recentTurns'][0]['status']);
+        self::assertNull($status['recentTurns'][0]['line']);
+        self::assertSame(0, $status['transcriptCount']);
+        self::assertSame([], $context->store->get(SceneStore::KEY)['transcript']);
+    }
+
+    public function testLateTimedOutPairReplyRestoresEarlierTranscriptWithoutRestarting(): void
+    {
+        $now = 1000;
+        [$context, $manager] = $this->makeConversationRig(static function () use (&$now): int { return $now; });
+        $manager->arm(['mode' => 'pair', 'actorIds' => [12, 13], 'maxTurns' => 1]);
+        $manager->send(['speakerCharacterId' => 12, 'listenerCharacterId' => 13, 'text' => 'Old prompt.']);
+        $oldTurnId = $context->gameService->turns[0]['turnId'];
+
+        $now += 300;
+        $manager->status();
+        $manager->send(['speakerCharacterId' => 13, 'listenerCharacterId' => 12, 'text' => 'New prompt.']);
+        $newTurnId = $context->gameService->turns[1]['turnId'];
+        $manager->onReplyCompleted(new DialogueReplyCompletedEvent(
+            'r-new', 'pt-1', null, 13, 'The new line.', [], 2, TurnKind::PLUGIN_TURN, $newTurnId
+        ));
+        $manager->onTurnCompleted(new TurnCompletedEvent(
+            'pt-1', $newTurnId, 'start_turn', 'full', 13, null, TurnCompletedEvent::SPOKEN, null, '2026-12-28T00:05:00Z'
+        ));
+
+        $oldReply = new DialogueReplyCompletedEvent(
+            'r-old-late', 'pt-1', null, 12, 'The old line.', [], 1, TurnKind::PLUGIN_TURN, $oldTurnId
+        );
+        $manager->onReplyCompleted($oldReply);
+        $manager->onTurnCompleted(new TurnCompletedEvent(
+            'pt-1', $oldTurnId, 'start_turn', 'full', 12, null, TurnCompletedEvent::SPOKEN, null, '2026-12-28T00:05:00Z'
+        ));
+        $manager->onReplyCompleted($oldReply);
+
+        $status = $manager->status();
+        self::assertCount(2, $context->gameService->turns);
+        self::assertNull($status['activeTurn']);
+        self::assertSame(['spoken', 'spoken'], array_column($status['recentTurns'], 'status'));
+        self::assertSame(['The old line.', 'The new line.'], array_column($status['recentTurns'], 'line'));
+        self::assertSame(2, $status['transcriptCount']);
+        self::assertSame([
+            ['speaker' => 'Mira', 'listener' => 'Nils', 'text' => 'The old line.', 'turnId' => $oldTurnId],
+            ['speaker' => 'Nils', 'listener' => 'Mira', 'text' => 'The new line.', 'turnId' => $newTurnId],
+        ], $context->store->get(SceneStore::KEY)['transcript']);
     }
 
     public function testPlayerListenerPauseEndAndPlayerInputStopContinuation(): void
@@ -944,12 +1143,12 @@ final class PrivateConversationTest extends TestCase
     }
 
     /** @return array{0: TestPluginContext, 1: SceneManager, 2: SceneHooks} */
-    private function makeConversationRig(): array
+    private function makeConversationRig(?\Closure $clock = null): array
     {
         $names = [12 => 'Mira', 13 => 'Nils', 14 => 'Talia'];
         $context = new TestPluginContext();
         $store = new SceneStore($context->saveStore());
-        $manager = new SceneManager($context, $store, new SoloReflector($context), null, [
+        $manager = new SceneManager($context, $store, new SoloReflector($context), $clock, [
             'playthroughActive' => static fn (): bool => true,
             'playthrough' => static fn (): array => ['id' => 'pt-1', 'gamets' => 1000, 'gametm' => 0],
             'spectatorEnabled' => static fn (): bool => false,
@@ -1044,7 +1243,7 @@ final class TestPluginContext implements PluginContext
     }
 
     public function id(): string { return Plugin::ID; }
-    public function version(): string { return '0.2.0-beta.3'; }
+    public function version(): string { return '0.2.0-beta.4'; }
     public function setting(string $name): mixed { return null; }
     public function log(int $level, string $message): void {}
     public function npcData(int $characterId): array { return []; }

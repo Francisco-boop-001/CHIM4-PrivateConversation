@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = ROOT / "CHIM" / "Plugins" / "private-conversation"
 META_PATH = ROOT / "meta.ini"
 PLUGIN_ID = "private-conversation"
-VERSION = "0.2.0-beta.3"
+VERSION = "0.2.0-beta.4"
 ARCHIVE_NAME = f"{PLUGIN_ID}-{VERSION}.zip"
 MEMBER_PREFIX = "CHIM/Plugins/private-conversation/"
 META_BYTES = f"[General]\nversion={VERSION}\nvalidated=true\n".encode("ascii")

@@ -1,6 +1,6 @@
 # Private Conversation for CHIM 4
 
-**[Download the MO2 ZIP · v0.2.0-beta.3](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.3/private-conversation-0.2.0-beta.3.zip)** · [Install](#install) · [Play your first scene](#play-your-first-scene) · [Why is everyone staring at me](#why-is-everyone-staring-at-me)
+**[Download the MO2 ZIP · v0.2.0-beta.4](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.4/private-conversation-0.2.0-beta.4.zip)** · [Install](#install) · [Play your first scene](#play-your-first-scene) · [Why is everyone staring at me](#why-is-everyone-staring-at-me)
 
 *Part of the World of Drama-Llama.*
 
@@ -16,7 +16,7 @@ You need **CHIM 4** on the game and server, plugin API 1.x and PHP 8.4.1 or late
 
 ### MO2 and the in-game panel
 
-1. Download **[private-conversation-0.2.0-beta.3.zip](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.3/private-conversation-0.2.0-beta.3.zip)**. That’s the entire shopping list. The two checksum files are for verification. GitHub’s *Source code* archives are for people who enjoy reading PHP. I’m told there are dozens of us.
+1. Download **[private-conversation-0.2.0-beta.4.zip](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/releases/download/v0.2.0-beta.4/private-conversation-0.2.0-beta.4.zip)**. That’s the entire shopping list. The two checksum files are for verification. GitHub’s *Source code* archives are for people who enjoy reading PHP. I’m told there are dozens of us.
 2. In Mod Organizer 2, use **Install a new mod from an archive**, select the ZIP as downloaded and enable it in the left pane. Upgrading? Replace the old PCV copy. Keep one active copy.
 3. Launch Skyrim through SKSE in MO2. Load your save and let CHIM connect. CHIM syncs the plugin to the server. There’s no ESP to tick and no second package to install.
 4. In CHIM’s in-game **Plugins** window, find **Private Conversation** and choose **Open**. If it’s missing, check **Settings → Tools → Server Plugins** in CHIM’s web interface. Look for **Enabled** and check **Problems** if it isn’t.
@@ -98,7 +98,8 @@ Solo is audible. A compatible **Mind Poisoning** installation can evaluate the r
 | Skyrim didn’t take the turn | Return to Skyrim, unpause it and check the connection. Try the in-game panel if switching to a browser pauses your game. |
 | **CHIM completed · playback unconfirmed** | CHIM finished processing the turn. It can’t guarantee the audio reached your speakers. If you heard it, carry on. |
 | **not_played** or **continuation_failed** | Check the last line you actually heard. A reported playback failure excludes that turn from PCV’s working transcript. Once the game is responsive, continue from the last successful beat. |
-| A reply stays **queued** | PCV makes a few status checks. Use **Refresh** before sending anything again. A second click on Send can produce a second performance. |
+| A reply stays **queued** | In Pair, Group and Free, PCV allows five minutes per turn. CHIM can still report a failure sooner. Click **Refresh** to check progress. Sending the same direction twice may get you an encore. |
+| **expired (timeout)** | Automatic replies stop. Keep the scene open and click **Refresh**. If CHIM sends the missing reply while the turn is still in the recent list, PCV can fill the gap without restarting the exchange. Continue with a new direction when you’re ready. |
 
 ## Under the hood
 
@@ -110,6 +111,6 @@ For multi-NPC scenes PCV requests full CHIM turns, directs the listener and star
 
 CHIM can hide up to 128 action names per turn. Other plugins may still supply descriptive text or offer an action PCV didn’t see. A late playback failure can also arrive after the next reply is already queued.
 
-**Why beta?** An earlier build managed a live three-turn exchange on CHIM 4.0.3 with the player excluded. The game’s nearby scan also found followers without a word of dialogue. This build’s integration was checked offline. A fresh in-game test of the complete path is still due.
+**Why beta?** In a live Pair test on an earlier build, the NPCs kept the conversation private for six turns. One reply took 154 seconds. I’d given it 150, so the plugin stopped the exchange and lost the line. I have since been advised that interrupting people is rude. This build passed an offline replay of that delay. It still needs an in-game check.
 
 [Report a problem](https://github.com/Francisco-boop-001/CHIM4-PrivateConversation/issues) with your PCV and CHIM versions, scene mode, in-game or browser panel, the exact status and the last line you actually heard. Please redact private dialogue. The llama has enough material.
